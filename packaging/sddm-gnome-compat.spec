@@ -50,13 +50,14 @@ install -Dm0644 RESEARCH.md README.md \
 
 %files
 %license LICENSE
-%doc README.md RESEARCH.md
 %{_libexecdir}/sddm-gnome-compat
 %{_unitdir}/sddm-gnome-compat.service
 %{_datadir}/dbus-1/system.d/org.gnome.DisplayManager.conf
 /usr/lib/pam.d/sddm-gnome-unlock-password
 /usr/lib/pam.d/sddm-gnome-unlock-fingerprint
 %dir %{_docdir}/sddm-for-gnome
+%{_docdir}/sddm-for-gnome/README.md
+%{_docdir}/sddm-for-gnome/RESEARCH.md
 
 %changelog
 * Wed Dec 16 2026 Sakib Shahariar <sakib209870@gmail.com> - 0.1.0-1
