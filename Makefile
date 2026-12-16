@@ -34,7 +34,8 @@ install: sddm-gnome-compat
 		$(DESTDIR)$(PREFIX)/lib/pam.d/sddm-gnome-unlock-password
 	install -Dm644 packaging/pam.d/sddm-gnome-unlock-fingerprint \
 		$(DESTDIR)$(PREFIX)/lib/pam.d/sddm-gnome-unlock-fingerprint
-	install -Dm644 RESEARCH.md README.md \
+	install -d $(DESTDIR)$(PREFIX)/share/doc/sddm-for-gnome
+	install -m0644 RESEARCH.md README.md \
 		$(DESTDIR)$(PREFIX)/share/doc/sddm-for-gnome/
 
 .PHONY: all clean install test-build
