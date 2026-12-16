@@ -29,7 +29,12 @@ security considerations, testing strategy, and phased plan.
 
 - [`RESEARCH.md`](RESEARCH.md) — upstream architecture audit (2026-12-16)
   covering SDDM, GDM, GNOME Shell, gnome-session, gnome-settings-daemon,
-  and systemd-logind, with file-level source references.
+  and systemd-logind, with file-level source references. Includes the
+  Phase 2 validation (§§11–18) and Phase 2.1 blocker resolution
+  (§§19–25).
+- [`tests/protocol_probe.py`](tests/protocol_probe.py) — non-privileged
+  libgdm protocol probe/spec dumper (no daemon; see
+  `RESEARCH.md` §23.3).
 
 ## License
 
