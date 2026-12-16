@@ -1,0 +1,34 @@
+#ifndef SDDM_CONSTANTS_H
+#define SDDM_CONSTANTS_H
+
+/* Test stub: only LIBEXEC_INSTALL_DIR is functionally relevant
+ * (Auth spawns $LIBEXEC_INSTALL_DIR/sddm-helper, which the integrated
+ * CMake build places in the test build dir). Other values mirror a
+ * /usr-prefix Fedora build. */
+
+#define BIN_INSTALL_DIR             "/usr/bin"
+#define LIBEXEC_INSTALL_DIR         "@TEST_LIBEXEC_DIR@"
+#define DATA_INSTALL_DIR            "/usr/share/sddm"
+#define SYS_CONFIG_DIR              "/etc"
+#define IMPORTS_INSTALL_DIR         "/usr/lib64/qt6/qml"
+#define COMPONENTS_TRANSLATION_DIR  "/usr/share/sddm/translations-qt6"
+#define RUNTIME_DIR                 "/run/sddm"
+#define STATE_DIR                   "/var/lib/sddm"
+#define ACCOUNTSSERVICE_DATA_DIR    "/var/lib/AccountsService"
+
+#define SESSION_COMMAND             "/etc/X11/xinit/Xsession"
+#define WAYLAND_SESSION_COMMAND     "/etc/sddm/wayland-session"
+
+#define CONFIG_FILE                 "/etc/sddm.conf"
+#define CONFIG_DIR                  "/etc/sddm.conf.d"
+#define SYSTEM_CONFIG_DIR           "/usr/lib/sddm/sddm.conf.d"
+
+#define LOG_FILE                    "/var/log/sddm.log"
+
+#define UID_MIN                     1000
+#define UID_MAX                     60000
+
+#define HALT_COMMAND "/usr/bin/systemctl poweroff"
+#define REBOOT_COMMAND "/usr/bin/systemctl reboot"
+
+#endif
