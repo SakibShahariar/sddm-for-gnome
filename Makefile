@@ -38,4 +38,14 @@ install: sddm-gnome-compat
 	install -m0644 RESEARCH.md README.md \
 		$(DESTDIR)$(PREFIX)/share/doc/sddm-for-gnome/
 
-.PHONY: all clean install test-build
+# Integrated subsystem test binary (Stage 3): production bridge +
+# embedded GLib subsystem from the fork dev tree, test-PAM worker.
+# Requires fork/work/dev prepared via:
+#   ./fork/extract.sh && cp -a fork/work/src fork/work/dev
+integrated-test-build:
+	@test -d fork/work/dev || { echo "fork/work/dev missing: run ./fork/extract.sh && cp -a fork/work/src fork/work/dev && patch -d fork/work/dev -p1 < fork/patches/fork/1000-gnome-compat-channels.patch" >&2; exit 1; }
+	cmake -S tests/integrated -B fork/work/integrated-build -DFORK_SRC=$(CURDIR)/fork/work/dev
+	cmake --build fork/work/integrated-build
+	cp fork/work/integrated-build/sddm-gnome-integrated-test ./sddm-gnome-integrated-test
+
+.PHONY: all clean install test-build integrated-test-build

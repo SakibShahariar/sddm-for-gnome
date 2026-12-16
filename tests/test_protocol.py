@@ -24,7 +24,8 @@ gi.require_version("Gio", "2.0")
 from gi.repository import Gio, GLib  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-BIN = os.path.join(ROOT, "sddm-gnome-compat")
+BIN = os.environ.get("COMPAT_BIN", os.path.join(ROOT, "sddm-gnome-compat"))
+INTEGRATED = os.environ.get("COMPAT_INTEGRATED") == "1"
 MANAGER = "org.gnome.DisplayManager.Manager"
 MANAGER_PATH = "/org/gnome/DisplayManager/Manager"
 FACTORY_PATH = "/org/gnome/DisplayManager/LocalDisplayFactory"
@@ -155,7 +156,8 @@ class Harness:
             self.stop_daemon()
         runtime = f"{self.tmp}/reauth-{mode}"
         env = dict(self.env, COMPAT_TEST_PAM_MODE=mode,
-                   G_MESSAGES_DEBUG="all")
+                   G_MESSAGES_DEBUG="all",
+                   COMPAT_BRIDGE_LOG=f"{self.tmp}/bridge.log")
         if extra_env:
             env.update(extra_env)
         proc = subprocess.Popen(
@@ -698,6 +700,21 @@ def main():
         check("socket-perm: normal channel works after fail-closed "
               "rejections",
               isinstance(addr_ok, str) and addr_ok.startswith("unix:"))
+
+        # Integrated-only: GLib->Qt bridge events delivered on the Qt
+        # main thread (written by the test host's bridge logger).
+        if INTEGRATED:
+            try:
+                with open(f"{h.tmp}/bridge.log", encoding="utf-8") as fh:
+                    blog = fh.read()
+            except OSError:
+                blog = ""
+            check("integrated: bridge name-acquired on Qt main thread",
+                  "name-acquired" in blog and "mainthread=1" in blog,
+                  f"blog={blog[:200]!r}")
+            check("integrated: bridge channel-opened on Qt main thread",
+                  "channel-opened" in blog and "mainthread=1" in blog,
+                  f"blog={blog[:200]!r}")
     finally:
         h.stop_all()
 

@@ -14,8 +14,9 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install build dependencies
         run: |
-          dnf install -y gcc glib2-devel pam-devel dbus-daemon \
-            python3-gobject shadow-utils gdm
+          dnf install -y gcc g++ glib2-devel pam-devel dbus-daemon \
+            python3-gobject shadow-utils gdm \
+            cmake qt6-qtbase-devel pkgconfig patch
       - name: Warning-free production build
         run: make clean && make
       - name: Protocol probe (spec dump)
@@ -28,3 +29,10 @@ jobs:
           make test-build
           useradd -m tester
           su tester -c 'python3 tests/test_protocol.py'
+      - name: Integrated subsystem build + suite (GLib thread in Qt host)
+        run: |
+          ./fork/extract.sh
+          cp -a fork/work/src fork/work/dev
+          for p in fork/patches/fork/*.patch; do patch -d fork/work/dev -p1 < "$p"; done
+          make integrated-test-build
+          su tester -c "COMPAT_BIN=$GITHUB_WORKSPACE/sddm-gnome-integrated-test COMPAT_INTEGRATED=1 python3 tests/test_protocol.py"
