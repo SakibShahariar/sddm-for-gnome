@@ -2185,3 +2185,133 @@ behaviour on abrupt daemon death and is not a daemon defect
 - RPM: **not rebuilt** — no packaging files changed in Phase 4.1
   (only `src/main.c`, `tests/test_protocol.py`, this document);
   Phase 4 RPM install/upgrade/uninstall/rollback results stand.
+
+---
+
+## Stage 3 — Embedded GLib/GDBus Integration into the SDDM Daemon (2026-12-16)
+
+G2 approved (Option 2). Scope honoured: channel/Manager/UserVerifier
+infrastructure inside the fork daemon; PAM worker remains a
+fork+exec child (Stage 4's helper migration *not* started);
+standalone `sddm-gnome-compat` byte-identical and still passing
+73/73 on the host after all test-harness changes.
+
+### 29.1 Implementation architecture
+
+Fork patch `patches/fork/1000-gnome-compat-channels.patch` (from the
+Stage-1 tree; applies cleanly, dry-run verified):
+
+- `src/daemon/gnome/gnome-compat.{c,h}` — the proven standalone
+  channel code (Manager, LocalDisplayFactory, UserVerifier,
+  rate limiting, worker supervision, logind resolution/unlock)
+  relocated into the daemon as a subsystem on a dedicated GLib
+  thread (`pthread_create`, own `GMainContext`, `GMainLoop`).
+  `main()`/CLI/signal handlers removed; start/stop via
+  `gnome_compat_start/stop`. System-bus connection is async with
+  2 s retry; name ownership is async and *non-fatal* on loss
+  (standalone exited; integrated logs and keeps login working).
+- `src/daemon/GnomeCompatBridge.{h,cpp}` — thin Qt owner: starts/
+  stops the subsystem, receives bridge events
+  (`name-acquired/lost`, `channel-opened/closed`) via queued
+  invocation on the Qt main thread. **Thread rule enforced by
+  design: all channel/GDBus state is touched only on the GLib
+  thread; the bridge callback (GLib thread) may only queue.**
+- `DaemonApp` starts the bridge before `SeatManager::initialize()`
+  (name ownership precedes any session Shell probe) and stops it
+  from `aboutToQuit`/destructor. **SDDM's existing `SignalHandler`
+  remains the only signal owner** (sigaction+socketpair → quit);
+  the subsystem installs no handlers. Skipped under `--test-mode`.
+- Worker: daemon binary re-executes itself as `--gnome-worker`
+  (dispatched in `main()` before Qt setup); same socketpair
+  framing/PAM sequence/PDEATHSIG hardening as standalone.
+
+### 29.2 Integration bugs found (would have been production bugs)
+
+1. **GDBusServer dispatch context.** Accepted private connections
+   dispatch on the *default* main context, which the Qt main thread
+   also iterates — verifier/conversation dispatch landed on the Qt
+   thread while Manager dispatch ran on the GLib thread; concurrent
+   channel-state access double-closed channels (evidence:
+   per-thread THREADCHECK tracing, `CALLER-RESULT_OK` firing after
+   `CALLER-REPLACE`). Fix: manual `GSocketListener` accept +
+   `g_dbus_connection_new` created on the GLib thread (context =
+   thread-default there), plus explicit `g_source_attach(ctx)` for
+   every io/child-watch/timeout source. Bonus: bind→chown/chmod
+   fail-closed now happens *before* `listen()`.
+2. **`g_source_remove()` searches only the default context.** With
+   explicit attachment, removed-by-ID silently failed; stale
+   sources fired on freed conversations (heap corruption in tests).
+   Fix: `GSource*` fields + `g_source_destroy`, with callbacks
+   NULLing their own source (timeout/child-watch auto-removal).
+3. **Registration race.** Async connection dispatch could beat the
+   ready callback (`Object does not exist` for a fast client).
+   Fix: `DELAY_MESSAGE_PROCESSING` — register objects in the ready
+   callback, then `g_dbus_connection_start_message_processing()`.
+4. **MT fork safety.** `execl` between fork and exec in a
+   multi-threaded process can deadlock on malloc locks; child now
+   uses only async-signal-safe calls + raw `execve` syscall with
+   stack argv (SIGPIPE ignore moved into the worker entry). Also
+   fixed a latent child fd-ordering bug (if `sv[0]==WORKER_FD`,
+   dup2-then-close would close the worker socket) — present but
+   unreachable in the standalone's fd layout; fixed in the port,
+   standalone left untouched.
+
+### 29.3 Validation (all actually run)
+
+- **Host protocol suite vs integrated subsystem** (test binary =
+  production bridge + subsystem C code, `COMPAT_TESTING` worker):
+  **74/74 twice** (73 standalone checks adapted + bridge
+  name-acquired/channel-opened-on-main-thread checks; cross-UID
+  `doas` check skipped in VM). Zero GLib source-removal/waitid
+  warnings in final runs.
+- **Standalone suite re-check on host: 73/73** (fallback intact).
+- **VM matrix against the integrated daemon** (direct cmake build
+  installed in VM; standalone service disabled):
+  lock→wrong password rejected (PAM failure logged by daemon
+  process)→correct unlock ✓; expired-password forced-change flow
+  ✓ (journal `account: expired password`, new password then works
+  for SSH, restored after); greeter renders (maldives QML) and
+  greeter password login ✓; Esc-cancel with live worker
+  (`/usr/bin/sddm --gnome-worker …` observed) then unlock ✓;
+  15 s conversation-timeout drop-in (deadline kill logged, Shell
+  re-begins, unlock) ✓; locked account (`usermod -L`: unlock
+  attempt rejected at auth stage, SSH denied; after timed
+  `usermod -U` same password unlocks) ✓; daemon SIGKILL with live
+  worker (worker dies via PDEATHSIG, systemd restarts daemon,
+  logind session survives, Esc+password unlocks) ✓; clean SIGTERM
+  stop (~125 ms, no workers, runtime dir empty of sockets) and
+  start (autologin session resumes, lock cycle) ✓; no SELinux AVCs
+  in the final configuration ✓.
+  Two VM-harness artifacts were diagnosed and are *not* product
+  bugs: direct `cmake --install` overwrote Fedora PAM files with
+  upstream ones (restored from Stage-1 sources), and wrong
+  `WAYLAND_SESSION_COMMAND` prefix in the first direct build
+  (rebuilt with spec defines). The mock-built RPM is the
+  supported install path.
+- Mock RPM build with Patch1000 + PAM source: **success**
+  (fedora-45-x86_64 mock chroot; main RPM 623K). Installed in the
+  VM over the direct-built binaries (`rpm -Uvh --force
+  --nosignature`): PAM file package-owned at
+  `/etc/pam.d/sddm-gnome-unlock-password`, daemon owns the name,
+  lock/unlock passes, no AVCs. **[VERIFIED]**
+
+### 29.4 Differences from the standalone daemon
+
+Same protocol/security/PAM logic; differences are lifecycle only:
+name-lost no longer exits the process; runtime dir default
+`/run/sddm-gnome-reauth` (env `COMPAT_RUNTIME_DIR` still honored);
+manual listener instead of `GDBusServer` (context control, above);
+explicit source attachment; signal handling owned by SDDM;
+`LocalDisplayFactory` still via D-Bus `Seat.SwitchToGreeter`
+(direct SeatManager bridging is a later-stage refinement, not
+needed for correctness here); subsystem skipped under
+`--test-mode`; config still internal defaults + env (G5).
+
+### 29.5 Limitations / Stage 4 boundary
+
+PAM reauthentication still runs in the re-exec'd worker, not in
+`sddm-helper` (Stage 4). Single subsystem instance per process.
+Bridge events are lifecycle notifications only; no Qt-side channel
+state exists yet. Runtime dir is created by the subsystem (no
+systemd `RuntimeDirectory=` change). Suspend/resume still
+unverified (unchanged from earlier phases).
