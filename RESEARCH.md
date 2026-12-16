@@ -2315,3 +2315,83 @@ Bridge events are lifecycle notifications only; no Qt-side channel
 state exists yet. Runtime dir is created by the subsystem (no
 systemd `RuntimeDirectory=` change). Suspend/resume still
 unverified (unchanged from earlier phases).
+
+---
+
+## Stage 4 — PAM Reauthentication via sddm-helper/Auth (audit first)
+
+### 30.1 Audit findings (inspected before any implementation)
+
+* **Concurrency:** `Auth::Private` registers each `Auth` object in a
+  singleton socket server by sequential id (`SocketServer::helpers`
+  map); every `Auth` spawns its own root `sddm-helper` QProcess which
+  connects back by id. Multiple concurrent Auth objects are natively
+  supported — the broker can mirror GLib conversations 1:1 with
+  Auth objects.cross-contamination risk is in *prompt batching* (below),
+  not in transport.
+* **Check-only mode exists but is not reauth:** with no `--start`
+  session path, `HelperApp::doAuth` authenticates, exchanges env via
+  the AUTHENTICATED message, and exits SUCCESS without
+  `openSession`. However `PamBackend::authenticate()` is login-shaped:
+  flags=0 (no `PAM_DISALLOW_NULL_AUTHTOK`), strict `acctMgmt`
+  (failure = auth failure; `NEW_AUTHTOK_REQD` → chauthtok and its
+  result decides), no `pam_setcred(REINITIALIZE)`, and the PAM
+  service is hardcoded (`sddm`/`sddm-greeter`/`sddm-autologin`) —
+  the unlock service cannot be selected today.
+* **Session side effects to suppress for reauth:** (a) both helper
+  failure paths call `utmpLogin(...,false)` → btmp record — must be
+  gated off (lock-screen failures are not login failures);
+  (b) `openSession` (setcred ESTABLISH + `pam_open_session` + PAM_TTY/
+  env injection) is already gated by session-path emptiness ✔;
+  (c) success utmp write is inside the same gate ✔;
+  (d) destructor `closeSession()` only warns when not open ✔;
+  (e) `pam_end` runs from `PamHandle` destructor ✔ (no leak).
+  logind session creation lives in the PAM *session* stack, only
+  reached via `pam_open_session` — never opened in reauth mode ✔.
+* **Prompt model mismatch (main design constraint):** helper
+  `converse()` *predicts* batched requests — a single PAM prompt
+  ("(current) UNIX password:") expands to a 3-prompt AuthRequest
+  (current/new/repeat templates) which the daemon must answer in
+  full before the helper returns the first response. UserVerifier
+  is one-prompt-at-a-time. Broker must decompose: present AuthRequest
+  prompts sequentially to GLib, collect answers, submit
+  `AuthRequest::done()` when the batch is complete. Prompt text is
+  the real PAM message (`findPrompt` substitutes it), `hidden`
+  maps to `SecretInfoQuery` secret flag.
+* **Cancellation/timeout:** `Auth::stop()` is *synchronous*
+  (terminate + `waitForFinished(5000)` + kill) — calling it from the
+  Qt main thread on a wedged helper would freeze the daemon. Needs
+  a `stopAsync()` addition. Helper handles SIGTERM itself
+  (SignalHandler → exit HELPER_OTHER_ERROR) — fast path is fine.
+  Auth has no conversation timeout: the GLib deadline stays owner
+  and drives broker cancellation.
+* **Credentials:** answers live only in daemon/helper memory;
+  `pam_setcred(REINITIALIZE)` effect is helper-process-local
+  (except on-disk ccaches, same as the worker it replaces).
+  Helper death (crash/kill) does not touch the user's existing
+  logind session — reauth never opens one.
+* **Error mapping:** Auth signals are coarse
+  (`ERROR_AUTHENTICATION`/`ERROR_INTERNAL`, exit statuses).
+  Broker mapping (preserving standalone semantics): broker-flagged
+  cancel → ConversationStopped only; deadline-cancel →
+  VerificationFailed+Stopped; `finished==SUCCESS` → complete;
+  `finished==HELPER_OTHER_ERROR` (crash) → failure;
+  `HELPER_AUTH_ERROR` + last error INTERNAL → ServiceUnavailable
+  (pam_start failure — a documented minor difference from the
+  worker's FAIL), otherwise failure.
+* **Testability:** `Auth` spawns `$LIBEXEC_INSTALL_DIR/sddm-helper`
+  (compile-time `Constants.h`). Integrated tests will compile the
+  helper from fork sources with a stub `Constants.h` pointing at
+  the test build dir, plus a `COMPAT_TESTING` fake backend in
+  `PamBackend` (permit/deny/unavailable via the real converse
+  plumbing) mirroring the worker's test modes. Production builds
+  see none of it.
+
+Design (implemented next): Auth gains `pamService` +
+`reauthentication` properties and `stopAsync()`; helper gains
+`--reauth`/`--pam-service`, reauth branch in `PamBackend`
+(DISALLOW_NULL, acct override incl. ignored chauthtok result —
+exact worker/GDM semantics — setcred REINITIALIZE ignored-result),
+`PamHandle::acctMgmtReauth()`, utmp-failure gating; broker in
+`GnomeCompatBridge` owns Auth objects by token (Qt thread),
+GLib conversations/plugins unchanged above the bridge.
