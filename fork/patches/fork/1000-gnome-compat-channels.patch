@@ -1,0 +1,2889 @@
+diff --git a/src/daemon/CMakeLists.txt b/src/daemon/CMakeLists.txt
+index ce89837..25c8d8b 100644
+--- a/src/daemon/CMakeLists.txt
++++ b/src/daemon/CMakeLists.txt
+@@ -22,6 +22,10 @@ set(DAEMON_SOURCES
+     ${CMAKE_SOURCE_DIR}/src/auth/AuthRequest.cpp
+ 
+     DaemonApp.cpp
++    GnomeCompatBridge.cpp
++    GnomeCompatBridge.h
++    gnome/gnome-compat.c
++    gnome/gnome-worker.c
+     Display.cpp
+     DisplayManager.cpp
+     DisplayServer.cpp
+@@ -59,13 +63,22 @@ qt_add_dbus_interface(DAEMON_SOURCES "${CMAKE_SOURCE_DIR}/data/interfaces/org.fr
+ qt_add_dbus_interface(DAEMON_SOURCES "${CMAKE_SOURCE_DIR}/data/interfaces/org.freedesktop.login1.Seat.xml"  "Login1Seat")
+ qt_add_dbus_interface(DAEMON_SOURCES "${CMAKE_SOURCE_DIR}/data/interfaces/org.freedesktop.login1.Session.xml"  "Login1Session")
+ 
++# Embedded GNOME compat subsystem (GLib thread; see
++# GnomeCompatBridge.h). Pure C sources compiled as C.
++find_package(PkgConfig REQUIRED)
++pkg_check_modules(GIO REQUIRED gio-unix-2.0)
++set_source_files_properties(gnome/gnome-compat.c gnome/gnome-worker.c
++                            PROPERTIES LANGUAGE C)
++
+ add_executable(sddm ${DAEMON_SOURCES})
++target_include_directories(sddm PRIVATE ${GIO_INCLUDE_DIRS})
+ target_link_libraries(sddm
+                       Qt${QT_MAJOR_VERSION}::DBus
+                       Qt${QT_MAJOR_VERSION}::Network
+                       Qt${QT_MAJOR_VERSION}::Qml
+                       ${LIBXAU_LINK_LIBRARIES}
+-                      ${LIBXCB_LIBRARIES})
++                      ${LIBXCB_LIBRARIES}
++                      ${GIO_LIBRARIES})
+ if(PAM_FOUND)
+     target_link_libraries(sddm ${PAM_LIBRARIES})
+ else()
+diff --git a/src/daemon/DaemonApp.cpp b/src/daemon/DaemonApp.cpp
+index 490068e..b6c5958 100644
+--- a/src/daemon/DaemonApp.cpp
++++ b/src/daemon/DaemonApp.cpp
+@@ -22,7 +22,9 @@
+ #include "Configuration.h"
+ #include "Constants.h"
+ #include "DisplayManager.h"
++#include "GnomeCompatBridge.h"
+ #include "PowerManager.h"
++#include "gnome/gnome-compat.h"
+ #include "SeatManager.h"
+ #include "SignalHandler.h"
+ 
+@@ -84,6 +86,18 @@ namespace SDDM {
+         // quit when SIGINT, SIGTERM received
+         connect(m_signalHandler, &SignalHandler::sigintReceived, this, &DaemonApp::quit);
+         connect(m_signalHandler, &SignalHandler::sigtermReceived, this, &DaemonApp::quit);
++
++        // GNOME compatibility subsystem (embedded GLib thread; the
++        // SignalHandler above remains the single signal owner — this
++        // subsystem installs no signal handlers of its own). Started
++        // before seats/greeters so org.gnome.DisplayManager is owned
++        // before any session's GNOME Shell probes canLock(). Skipped
++        // in test mode (session-bus upstream objects only).
++        m_gnomeCompat = new GnomeCompatBridge(this);
++        connect(this, &QCoreApplication::aboutToQuit, m_gnomeCompat, &GnomeCompatBridge::stop);
++        if (!m_testing)
++            m_gnomeCompat->start();
++
+         // log message
+         qDebug() << "Starting...";
+ 
+@@ -116,6 +130,16 @@ namespace SDDM {
+         return m_signalHandler;
+     }
+ 
++    GnomeCompatBridge *DaemonApp::gnomeCompat() const {
++        return m_gnomeCompat;
++    }
++
++    DaemonApp::~DaemonApp() {
++        // Idempotent; normally already stopped via aboutToQuit.
++        if (m_gnomeCompat)
++            m_gnomeCompat->stop();
++    }
++
+     int DaemonApp::newSessionId() {
+         return m_lastSessionId++;
+     }
+@@ -127,6 +151,12 @@ int main(int argc, char **argv) {
+     for (int i = 0; i < argc; i++)
+         arguments << QString::fromLocal8Bit(argv[i]);
+ 
++    // GNOME PAM worker: fork+exec'd by the embedded compat subsystem
++    // per reauthentication conversation. Must run before any Qt app
++    // setup (pure C/PAM path, see gnome/gnome-worker.c).
++    if (arguments.size() > 1 && arguments.at(1) == QLatin1String("--gnome-worker"))
++        return gnome_worker_main(argc, argv);
++
+     if (arguments.contains(QStringLiteral("--help")) || arguments.contains(QStringLiteral("-h"))) {
+         std::cout << "Usage: sddm [options]\n"
+                   << "Options: \n"
+diff --git a/src/daemon/DaemonApp.h b/src/daemon/DaemonApp.h
+index b72873e..7269372 100644
+--- a/src/daemon/DaemonApp.h
++++ b/src/daemon/DaemonApp.h
+@@ -27,6 +27,7 @@
+ namespace SDDM {
+     class Configuration;
+     class DisplayManager;
++    class GnomeCompatBridge;
+     class PowerManager;
+     class SeatManager;
+     class SignalHandler;
+@@ -36,6 +37,7 @@ namespace SDDM {
+         Q_DISABLE_COPY(DaemonApp)
+     public:
+         explicit DaemonApp(int &argc, char **argv);
++        ~DaemonApp() override;
+ 
+         static DaemonApp *instance() { return self; }
+ 
+@@ -48,6 +50,7 @@ namespace SDDM {
+         PowerManager *powerManager() const;
+         SeatManager *seatManager() const;
+         SignalHandler *signalHandler() const;
++        GnomeCompatBridge *gnomeCompat() const;
+ 
+     public slots:
+         int newSessionId();
+@@ -62,6 +65,7 @@ namespace SDDM {
+         PowerManager *m_powerManager { nullptr };
+         SeatManager *m_seatManager { nullptr };
+         SignalHandler *m_signalHandler { nullptr };
++        GnomeCompatBridge *m_gnomeCompat { nullptr };
+     };
+ }
+ 
+diff --git a/src/daemon/GnomeCompatBridge.cpp b/src/daemon/GnomeCompatBridge.cpp
+new file mode 100644
+index 0000000..6ac6e31
+--- /dev/null
++++ b/src/daemon/GnomeCompatBridge.cpp
+@@ -0,0 +1,73 @@
++/*
++ * GnomeCompatBridge — see GnomeCompatBridge.h.
++ * Copyright (C) 2026 Sakib Shahariar. GPL-2.0-or-later.
++ */
++
++#include "GnomeCompatBridge.h"
++
++#include <QDebug>
++#include <QMetaObject>
++#include <QThread>
++
++namespace SDDM {
++
++    GnomeCompatBridge::GnomeCompatBridge(QObject *parent)
++        : QObject(parent)
++    {
++    }
++
++    GnomeCompatBridge::~GnomeCompatBridge()
++    {
++        stop();
++    }
++
++    void GnomeCompatBridge::bridgeCallback(void *data, const char *event, long peerPid)
++    {
++        // Runs on the GLib thread: queued invocation only, never
++        // touch Qt state directly here.
++        QMetaObject::invokeMethod(static_cast<QObject *>(data), "deliverEvent",
++                                  Qt::QueuedConnection,
++                                  Q_ARG(QString, QString::fromUtf8(event)),
++                                  Q_ARG(qint64, static_cast<qint64>(peerPid)));
++    }
++
++    bool GnomeCompatBridge::start()
++    {
++        if (m_started)
++            return true;
++        GnomeCompatConfig config{};
++        m_handle = gnome_compat_start(&config, &GnomeCompatBridge::bridgeCallback, this);
++        m_started = m_handle != nullptr;
++        if (!m_started)
++            qWarning() << "GNOME compat subsystem failed to start (login unaffected)";
++        return m_started;
++    }
++
++    void GnomeCompatBridge::stop()
++    {
++        if (!m_started)
++            return;
++        m_started = false;
++        gnome_compat_stop(m_handle);
++        m_handle = nullptr;
++    }
++
++    void GnomeCompatBridge::deliverEvent(const QString &event, qint64 peerPid)
++    {
++        Q_ASSERT(QThread::currentThread() == thread());
++        if (event == QLatin1String("channel-opened")) {
++            qDebug() << "GNOME compat channel opened for pid" << peerPid;
++            Q_EMIT channelOpened(peerPid);
++        } else if (event == QLatin1String("channel-closed")) {
++            qDebug() << "GNOME compat channel closed for pid" << peerPid;
++            Q_EMIT channelClosed(peerPid);
++        } else if (event == QLatin1String("name-acquired")) {
++            qDebug() << "GNOME compat owns org.gnome.DisplayManager";
++            Q_EMIT nameAcquired();
++        } else if (event == QLatin1String("name-lost")) {
++            qWarning() << "GNOME compat lost org.gnome.DisplayManager ownership";
++            Q_EMIT nameLost();
++        }
++    }
++
++}
+diff --git a/src/daemon/GnomeCompatBridge.h b/src/daemon/GnomeCompatBridge.h
+new file mode 100644
+index 0000000..53f557d
+--- /dev/null
++++ b/src/daemon/GnomeCompatBridge.h
+@@ -0,0 +1,49 @@
++/*
++ * GnomeCompatBridge — Qt-side owner of the embedded GNOME compat
++ * subsystem (Stage 3, Option 2 embedded GLib thread).
++ *
++ * Copyright (C) 2026 Sakib Shahariar. GPL-2.0-or-later.
++ *
++ * Thread ownership: all channel/GDBus state lives on the GLib thread
++ * inside gnome-compat.c and is never touched from Qt. This object
++ * only starts/stops the subsystem and re-emits bridge events on the
++ * Qt main thread (the C callback runs on the GLib thread and posts
++ * here via queued invocation).
++ */
++
++#ifndef SDDM_GNOMECOMPATBRIDGE_H
++#define SDDM_GNOMECOMPATBRIDGE_H
++
++#include <QObject>
++
++#include "gnome/gnome-compat.h"
++
++namespace SDDM {
++
++    class GnomeCompatBridge : public QObject {
++        Q_OBJECT
++    public:
++        explicit GnomeCompatBridge(QObject *parent = nullptr);
++        ~GnomeCompatBridge() override;
++
++        bool start();
++        void stop();
++
++    Q_SIGNALS:
++        void channelOpened(qint64 peerPid);
++        void channelClosed(qint64 peerPid);
++        void nameAcquired();
++        void nameLost();
++
++    public slots:
++        void deliverEvent(const QString &event, qint64 peerPid);
++
++    private:
++        static void bridgeCallback(void *data, const char *event, long peerPid);
++        GnomeCompat *m_handle { nullptr };
++        bool m_started { false };
++    };
++
++}
++
++#endif // SDDM_GNOMECOMPATBRIDGE_H
+diff --git a/src/daemon/gnome/gnome-compat.c b/src/daemon/gnome/gnome-compat.c
+new file mode 100644
+index 0000000..e33c685
+--- /dev/null
++++ b/src/daemon/gnome/gnome-compat.c
+@@ -0,0 +1,2100 @@
++/*
++ * gnome-compat.c — embedded GNOME compatibility subsystem for SDDM.
++ *
++ * Ported from the standalone sddm-gnome-compat daemon (Stage 3,
++ * Option 2 embedded GLib thread; see spike/SPIKE.md). Copyright
++ * (C) 2026 Sakib Shahariar, GPL-2.0-or-later. Implemented from the
++ * libgdm protocol specification and independently verified behavior;
++ * no GDM source code copied.
++ *
++ * Thread ownership: everything in this file runs on the dedicated
++ * GLib thread spawned by gnome_compat_start() (see gnome-compat.h).
++ * The daemon itself never runs PAM: each conversation forks a worker
++ * (./gnome-worker.c, re-exec of the daemon binary as --gnome-worker)
++ * performing one reauthentication PAM transaction over a socketpair.
++ */
++#define _GNU_SOURCE
++#include "gnome-compat.h"
++#include "gnome-protocol.h"
++
++#include <grp.h>
++#include <pwd.h>
++#include <sys/prctl.h>
++#include <stdlib.h>
++#include <sys/file.h>
++#include <sys/wait.h>
++#include <pthread.h>
++
++#define COMPAT_NAME "org.gnome.DisplayManager"
++#define MANAGER_PATH "/org/gnome/DisplayManager/Manager"
++#define MANAGER_IFACE "org.gnome.DisplayManager.Manager"
++#define FACTORY_PATH "/org/gnome/DisplayManager/LocalDisplayFactory"
++#define FACTORY_IFACE "org.gnome.DisplayManager.LocalDisplayFactory"
++#define SESSION_PATH "/org/gnome/DisplayManager/Session"
++#define VERIFIER_IFACE "org.gnome.DisplayManager.UserVerifier"
++#define CHOICELIST_IFACE "org.gnome.DisplayManager.UserVerifier.ChoiceList"
++#define CUSTOMJSON_IFACE "org.gnome.DisplayManager.UserVerifier.CustomJSON"
++#define LOGIN1_NAME "org.freedesktop.login1"
++#define LOGIN1_PATH "/org/freedesktop/login1"
++#define LOGIN1_MANAGER_IFACE "org.freedesktop.login1.Manager"
++#define LOGIN1_SESSION_IFACE "org.freedesktop.login1.Session"
++#define SDDM_NAME "org.freedesktop.DisplayManager"
++#define SDDM_SEAT_IFACE "org.freedesktop.DisplayManager.Seat"
++#define COMPAT_VERSION "3.6.0"
++
++#define CHANNEL_IDLE_TIMEOUT_SEC 180
++#define CONVERSATION_TIMEOUT_SEC 150
++#define MAX_FAILED_ATTEMPTS 5
++#define MAX_CHANNELS 16
++#define MAX_CONVERSATIONS_PER_CHANNEL 4
++#define RATE_LIMIT_PER_MIN 10
++
++static void bridge_emit (const char *event, long peer_pid);
++
++/* The GLib thread's context, assigned in gnome_thread_main (tail). */
++static GMainContext *glib_ctx;
++
++/* Attach a source to the GLib thread's context explicitly. The
++ * convenience *_add APIs attach to the thread-default context of the
++ * calling thread; explicit attachment guarantees every source this
++ * subsystem creates dispatches on the GLib thread regardless of
++ * which thread happens to create it (critical: GDBusServer-created
++ * connections dispatch on the default context, which the Qt main
++ * thread also iterates — see spike/SPIKE.md hardening findings). */
++static GSource *
++attach_source (GSource *source)
++{
++    g_source_attach (source, glib_ctx);
++    g_source_unref (source); /* context owns it; pointer is borrowed */
++    return source;
++}
++
++static const char *MANAGER_XML =
++    "<node>"
++    "  <interface name=\"org.gnome.DisplayManager.Manager\">"
++    "    <method name=\"RegisterDisplay\"/>"
++    "    <method name=\"RegisterSession\"/>"
++    "    <method name=\"OpenSession\">"
++    "      <arg name=\"address\" type=\"s\" direction=\"out\"/>"
++    "    </method>"
++    "    <method name=\"OpenReauthenticationChannel\">"
++    "      <arg name=\"username\" type=\"s\" direction=\"in\"/>"
++    "      <arg name=\"address\" type=\"s\" direction=\"out\"/>"
++    "    </method>"
++    "    <property name=\"Version\" type=\"s\" access=\"read\"/>"
++    "  </interface>"
++    "</node>";
++
++static const char *SESSION_XML =
++    "<node>"
++    "  <interface name=\"org.gnome.DisplayManager.UserVerifier\">"
++    "    <method name=\"EnableExtensions\">"
++    "      <arg name=\"extensions\" type=\"as\" direction=\"in\"/>"
++    "    </method>"
++    "    <method name=\"BeginVerification\">"
++    "      <arg name=\"service_name\" type=\"s\" direction=\"in\"/>"
++    "    </method>"
++    "    <method name=\"BeginVerificationForUser\">"
++    "      <arg name=\"service_name\" type=\"s\" direction=\"in\"/>"
++    "      <arg name=\"username\" type=\"s\" direction=\"in\"/>"
++    "    </method>"
++    "    <method name=\"AnswerQuery\">"
++    "      <arg name=\"service_name\" type=\"s\" direction=\"in\"/>"
++    "      <arg name=\"answer\" type=\"s\" direction=\"in\"/>"
++    "    </method>"
++    "    <method name=\"Cancel\"/>"
++    "    <signal name=\"ConversationStarted\">"
++    "      <arg name=\"service_name\" type=\"s\"/>"
++    "    </signal>"
++    "    <signal name=\"ConversationStopped\">"
++    "      <arg name=\"service_name\" type=\"s\"/>"
++    "    </signal>"
++    "    <signal name=\"ReauthenticationStarted\">"
++    "      <arg name=\"pid_of_caller\" type=\"i\"/>"
++    "    </signal>"
++    "    <signal name=\"Info\">"
++    "      <arg name=\"service_name\" type=\"s\"/>"
++    "      <arg name=\"info\" type=\"s\"/>"
++    "    </signal>"
++    "    <signal name=\"Problem\">"
++    "      <arg name=\"service_name\" type=\"s\"/>"
++    "      <arg name=\"problem\" type=\"s\"/>"
++    "    </signal>"
++    "    <signal name=\"InfoQuery\">"
++    "      <arg name=\"service_name\" type=\"s\"/>"
++    "      <arg name=\"query\" type=\"s\"/>"
++    "    </signal>"
++    "    <signal name=\"SecretInfoQuery\">"
++    "      <arg name=\"service_name\" type=\"s\"/>"
++    "      <arg name=\"query\" type=\"s\"/>"
++    "    </signal>"
++    "    <signal name=\"Reset\"/>"
++    "    <signal name=\"ServiceUnavailable\">"
++    "      <arg name=\"service_name\" type=\"s\"/>"
++    "      <arg name=\"message\" type=\"s\"/>"
++    "    </signal>"
++    "    <signal name=\"VerificationFailed\">"
++    "      <arg name=\"service_name\" type=\"s\"/>"
++    "    </signal>"
++    "    <signal name=\"VerificationComplete\">"
++    "      <arg name=\"service_name\" type=\"s\"/>"
++    "    </signal>"
++    "  </interface>"
++    "  <interface name=\"org.gnome.DisplayManager.UserVerifier.ChoiceList\">"
++    "    <method name=\"SelectChoice\">"
++    "      <arg name=\"service_name\" type=\"s\" direction=\"in\"/>"
++    "      <arg name=\"choice\" type=\"s\" direction=\"in\"/>"
++    "    </method>"
++    "    <signal name=\"ChoiceQuery\">"
++    "      <arg name=\"service_name\" type=\"s\"/>"
++    "      <arg name=\"prompt_message\" type=\"s\"/>"
++    "      <arg name=\"list\" type=\"a{ss}\"/>"
++    "    </signal>"
++    "  </interface>"
++    "  <interface name=\"org.gnome.DisplayManager.UserVerifier.CustomJSON\">"
++    "    <method name=\"Reply\">"
++    "      <arg name=\"service_name\" type=\"s\" direction=\"in\"/>"
++    "      <arg name=\"reply\" type=\"s\" direction=\"in\"/>"
++    "    </method>"
++    "    <method name=\"ReportError\">"
++    "      <arg name=\"service_name\" type=\"s\" direction=\"in\"/>"
++    "      <arg name=\"error\" type=\"s\" direction=\"in\"/>"
++    "    </method>"
++    "    <signal name=\"Request\">"
++    "      <arg name=\"service_name\" type=\"s\"/>"
++    "      <arg name=\"protocol\" type=\"s\"/>"
++    "      <arg name=\"version\" type=\"u\"/>"
++    "      <arg name=\"request\" type=\"s\"/>"
++    "    </signal>"
++    "  </interface>"
++    "</node>";
++
++static const char *FACTORY_XML =
++    "<node>"
++    "  <interface name=\"org.gnome.DisplayManager.LocalDisplayFactory\">"
++    "    <method name=\"CreateTransientDisplay\">"
++    "      <arg name=\"id\" type=\"o\" direction=\"out\"/>"
++    "    </method>"
++    "    <method name=\"CreateUserDisplay\">"
++    "      <arg name=\"user\" type=\"s\" direction=\"in\"/>"
++    "    </method>"
++    "    <method name=\"DestroyUserDisplay\">"
++    "      <arg name=\"user\" type=\"s\" direction=\"in\"/>"
++    "    </method>"
++    "  </interface>"
++    "</node>";
++
++/* ------------------------------------------------------------------ */
++/* Options / globals                                                  */
++
++typedef struct {
++    char *runtime_dir;
++    char *pam_service_password;
++    gint fail_limit;
++    gint fail_window_sec;
++    gint rate_window_sec;
++    gint conversation_timeout_sec;
++} Options;
++
++static Options opt;
++static GDBusConnection *system_conn = NULL;
++static GMainLoop *main_loop = NULL;
++static char *self_exe = NULL;
++static GHashTable *channels_by_session; /* session_id -> Channel* */
++static guint64 next_channel_id = 1;
++
++typedef struct Channel Channel;
++typedef struct Conversation Conversation;
++
++struct Conversation {
++    Channel *channel;
++    char *service;      /* wire name, e.g. "gdm-password" */
++    char *pam_service;  /* local PAM service name */
++    GPid pid;
++    int sock_fd;        /* socketpair end to worker, -1 when closed */
++    GSource *io_source;       /* borrowed from glib_ctx, NULL when gone */
++    GSource *child_watch;
++    GSource *deadline_source;
++    GString *rxbuf;
++    gboolean pending_answer;
++    gboolean started;   /* ConversationStarted emitted */
++    gboolean done;      /* result handled / being cleaned up */
++    gboolean cleaned;   /* conversation_cleanup() already ran */
++};
++
++struct Channel {
++    guint64 id;
++    char *username;
++    uid_t uid;
++    pid_t pid;
++    int pidfd;
++    guint64 starttime;
++    char *session_id;
++    char *session_path;
++    char *seat_name;    /* e.g. "seat0" */
++    char *tty;          /* may be "" */
++    GSocketListener *listener; /* closed after first accept */
++    char *guid;                /* D-Bus server GUID for this channel */
++    char *sock_path;          /* bound unix socket path */
++    GDBusAuthObserver *observer; /* kept alive until channel_close */
++    GDBusConnection *client_conn; /* accepted private-bus connection */
++    guint verifier_reg;
++    guint choice_reg;
++    guint customjson_reg;
++    gboolean accepted;
++    GHashTable *conversations; /* service -> Conversation* */
++    guint failed_attempts;
++    GSource *idle_source;
++    gint64 created_mono;
++};
++
++static void channel_close (Channel *ch);
++static void conversation_cleanup (Conversation *conv);
++static void emit_verifier_signal (Channel *ch, const char *signal_name,
++                                  GVariant *params);
++static void record_pam_failure (uid_t uid);
++static void clear_pam_failures (uid_t uid);
++
++static GQuark service_unavailable_quark (void)
++{
++    static volatile gsize q = 0;
++    if (q == 0) {
++        static const GDBusErrorEntry entries[] = {
++            { 0, "org.gnome.DisplayManager.SessionWorker.Error.ServiceUnavailable" },
++        };
++        g_dbus_error_register_error_domain (
++            "org.gnome.DisplayManager.SessionWorker.Error.ServiceUnavailable",
++            &q, entries, 1);
++    }
++    return (GQuark) q;
++}
++
++/* ------------------------------------------------------------------ */
++/* Small helpers                                                      */
++
++static gboolean
++sender_is_alive (Channel *ch)
++{
++    if (ch->pidfd < 0 || compat_pidfd_exited (ch->pidfd))
++        return FALSE;
++    /* pid reuse / replacement check */
++    return compat_proc_starttime (ch->pid) == ch->starttime;
++}
++
++static gboolean
++get_peer_pid_uid (GDBusConnection *conn, const char *sender,
++                  pid_t *out_pid, uid_t *out_uid)
++{
++    GError *error = NULL;
++    GVariant *reply = g_dbus_connection_call_sync (
++        conn, "org.freedesktop.DBus", "/org/freedesktop/DBus",
++        "org.freedesktop.DBus", "GetConnectionCredentials",
++        g_variant_new ("(s)", sender), G_VARIANT_TYPE ("(a{sv})"),
++        G_DBUS_CALL_FLAGS_NONE, 5000, NULL, &error);
++    if (reply == NULL) {
++        g_warning ("GetConnectionCredentials(%s) failed: %s",
++                   sender, error ? error->message : "unknown");
++        g_clear_error (&error);
++        return FALSE;
++    }
++    GVariantIter iter;
++    g_variant_iter_init (&iter, g_variant_get_child_value (reply, 0));
++    gboolean have_pid = FALSE, have_uid = FALSE;
++    const char *key;
++    GVariant *val;
++    while (g_variant_iter_next (&iter, "{&sv}", &key, &val)) {
++        guint32 v = 0;
++        if (g_variant_is_of_type (val, G_VARIANT_TYPE ("u")))
++            g_variant_get (val, "u", &v);
++        else
++            continue;
++        if (g_strcmp0 (key, "ProcessID") == 0) {
++            *out_pid = (pid_t) v;
++            have_pid = TRUE;
++        } else if (g_strcmp0 (key, "UnixUserID") == 0) {
++            *out_uid = (uid_t) v;
++            have_uid = TRUE;
++        }
++    }
++    g_variant_unref (reply);
++    return have_pid && have_uid;
++}
++
++static gboolean
++lookup_uid_for_username (const char *username, uid_t *out_uid)
++{
++    struct passwd pwbuf;
++    struct passwd *pw = NULL;
++    char buf[1024];
++    int rc = getpwnam_r (username, &pwbuf, buf, sizeof buf, &pw);
++    if (rc != 0 || pw == NULL)
++        return FALSE;
++    *out_uid = pw->pw_uid;
++    return TRUE;
++}
++
++static GVariant *
++system_call (const char *dest, const char *path, const char *iface,
++             const char *method, GVariant *params,
++             const GVariantType *reply_type)
++{
++    GError *error = NULL;
++    GVariant *reply = g_dbus_connection_call_sync (
++        system_conn, dest, path, iface, method, params, reply_type,
++        G_DBUS_CALL_FLAGS_NONE, 5000, NULL, &error);
++    if (reply == NULL) {
++        g_debug ("call %s.%s failed: %s", iface, method,
++                 error ? error->message : "unknown");
++        g_clear_error (&error);
++    }
++    return reply;
++}
++
++/* ------------------------------------------------------------------ */
++/* logind session resolution                                          */
++
++typedef struct {
++    char *session_id;
++    char *session_path;
++    char *seat_name;
++    char *tty;
++    uid_t uid;
++} ResolvedSession;
++
++static void
++resolved_session_clear (ResolvedSession *r)
++{
++    g_clear_pointer (&r->session_id, g_free);
++    g_clear_pointer (&r->session_path, g_free);
++    g_clear_pointer (&r->seat_name, g_free);
++    g_clear_pointer (&r->tty, g_free);
++    memset (r, 0, sizeof *r);
++}
++
++/* Fetch session properties; validate class/type/seat/state and owner. */
++static gboolean
++check_session_props (const char *path, uid_t expect_uid,
++                     ResolvedSession *out)
++{
++    GVariant *reply = system_call (
++        LOGIN1_NAME, path, "org.freedesktop.DBus.Properties", "GetAll",
++        g_variant_new ("(s)", LOGIN1_SESSION_IFACE),
++        G_VARIANT_TYPE ("(a{sv})"));
++    if (reply == NULL)
++        return FALSE;
++
++    GVariant *props = g_variant_get_child_value (reply, 0);
++    g_variant_unref (reply);
++
++    const char *klass = NULL, *type = NULL, *state = NULL, *tty = NULL;
++    const char *seat_name = NULL, *session_id_str = NULL;
++    guint32 session_uid = G_MAXUINT32;
++    GVariantIter iter;
++    const char *key;
++    GVariant *val;
++    g_variant_iter_init (&iter, props);
++    while (g_variant_iter_next (&iter, "{&sv}", &key, &val)) {
++        if (g_strcmp0 (key, "Class") == 0)
++            g_variant_get (val, "&s", &klass);
++        else if (g_strcmp0 (key, "Type") == 0)
++            g_variant_get (val, "&s", &type);
++        else if (g_strcmp0 (key, "State") == 0)
++            g_variant_get (val, "&s", &state);
++        else if (g_strcmp0 (key, "TTY") == 0)
++            g_variant_get (val, "&s", &tty);
++        else if (g_strcmp0 (key, "Id") == 0)
++            g_variant_get (val, "&s", &session_id_str);
++        else if (g_strcmp0 (key, "Seat") == 0 &&
++                 g_variant_is_of_type (val, G_VARIANT_TYPE ("(so)"))) {
++            /* logind Seat property is (seat_id, object_path). */
++            const char *seat_path = NULL;
++            g_variant_get (val, "(&s&o)", &seat_name, &seat_path);
++            (void) seat_path;
++        }
++        else if (g_strcmp0 (key, "User") == 0 &&
++                 g_variant_is_of_type (val, G_VARIANT_TYPE ("(uo)"))) {
++            /* logind User property is (uid, object_path). */
++            const char *user_path = NULL;
++            g_variant_get (val, "(u&o)", &session_uid, &user_path);
++            (void) user_path;
++        }
++    }
++
++    gboolean ok = FALSE;
++    if (klass != NULL && g_strcmp0 (klass, "user") == 0 &&
++        type != NULL && (g_strcmp0 (type, "wayland") == 0 ||
++                         g_strcmp0 (type, "x11") == 0) &&
++        state != NULL && (g_strcmp0 (state, "online") == 0 ||
++                          g_strcmp0 (state, "active") == 0) &&
++        seat_name != NULL && seat_name[0] != '\0' &&
++        session_id_str != NULL &&
++        session_uid == (guint32) expect_uid) {
++        out->session_path = g_strdup (path);
++        out->session_id = g_strdup (session_id_str);
++        out->seat_name = g_strdup (seat_name);
++        out->tty = g_strdup (tty ? tty : "");
++        out->uid = (uid_t) session_uid;
++        ok = TRUE;
++    }
++    g_variant_unref (props);
++    return ok;
++}
++
++static gboolean
++resolve_session_for_pid (pid_t pid, uid_t uid, ResolvedSession *out)
++{
++    GVariant *reply = system_call (
++        LOGIN1_NAME, LOGIN1_PATH, LOGIN1_MANAGER_IFACE, "GetSessionByPID",
++        g_variant_new ("(u)", (guint32) pid), G_VARIANT_TYPE ("(o)"));
++    if (reply == NULL)
++        return FALSE;
++    const char *path = NULL;
++    g_variant_get_child (reply, 0, "&o", &path);
++    char *path_copy = g_strdup (path);
++    g_variant_unref (reply);
++    gboolean ok = check_session_props (path_copy, uid, out);
++    g_free (path_copy);
++    return ok;
++}
++
++/* Fallback when the sender pid is in a user service rather than a
++ * session scope (the gnome-shell case): exactly one graphical user
++ * session for this uid must exist. */
++static gboolean
++resolve_session_for_uid (uid_t uid, ResolvedSession *out)
++{
++    GVariant *reply = system_call (
++        LOGIN1_NAME, LOGIN1_PATH, LOGIN1_MANAGER_IFACE, "ListSessionsEx",
++        NULL, G_VARIANT_TYPE ("(a(sussussbto))"));
++    if (reply == NULL)
++        return FALSE;
++
++    GVariant *arr = g_variant_get_child_value (reply, 0);
++    g_variant_unref (reply);
++    GVariantIter iter;
++    g_variant_iter_init (&iter, arr);
++    GVariant *entry;
++    int candidates = 0;
++    char *best_path = NULL;
++    while ((entry = g_variant_iter_next_value (&iter)) != NULL) {
++        const char *sid = NULL, *uname = NULL, *seat_id = NULL;
++        const char *klass = NULL, *tty_name = NULL, *spath = NULL;
++        guint32 euid = 0, leader = 0;
++        gboolean has_seat = TRUE;
++        guint64 idle_t = 0;
++        /* (s u s s u s s b t o) per login1 ListSessionsEx documentation;
++         * type/state are validated by the follow-up property fetch. */
++        g_variant_get (entry, "(&su&s&su&s&sbt&o)", &sid, &euid, &uname,
++                       &seat_id, &leader, &klass, &tty_name, &has_seat,
++                       &idle_t, &spath);
++        (void) sid; (void) uname; (void) has_seat; (void) leader; (void) idle_t;
++        if (euid == (guint32) uid && klass != NULL &&
++            g_strcmp0 (klass, "user") == 0 &&
++            seat_id != NULL && seat_id[0] != '\0') {
++            candidates++;
++            g_free (best_path);
++            best_path = g_strdup (spath);
++        }
++        g_variant_unref (entry);
++    }
++    g_variant_unref (arr);
++    if (candidates != 1) {
++        g_free (best_path);
++        return FALSE;
++    }
++    gboolean ok = check_session_props (best_path, uid, out);
++    g_free (best_path);
++    return ok;
++}
++
++static gboolean
++resolve_sender_session (pid_t pid, uid_t uid, ResolvedSession *out)
++{
++    if (resolve_session_for_pid (pid, uid, out))
++        return TRUE;
++    resolved_session_clear (out);
++    return resolve_session_for_uid (uid, out);
++}
++
++static void
++logind_unlock_cb (GObject *source_object, GAsyncResult *res, gpointer data)
++{
++    char *session_id = data;
++    GDBusConnection *conn = G_DBUS_CONNECTION (source_object);
++    GError *error = NULL;
++    GVariant *reply = g_dbus_connection_call_finish (conn, res, &error);
++    if (reply == NULL) {
++        g_warning ("logind UnlockSession(%s) failed: %s", session_id,
++                   error ? error->message : "unknown");
++        g_clear_error (&error);
++    } else {
++        g_variant_unref (reply);
++    }
++    g_free (session_id);
++}
++
++/* Async on purpose: a sync call here would pump a nested main loop
++ * inside the worker I/O callback and let other handlers run (and
++ * potentially free the channel) re-entrantly mid-callback. */
++static void
++logind_unlock_session (const char *session_id)
++{
++    g_dbus_connection_call (system_conn, LOGIN1_NAME, LOGIN1_PATH,
++                            LOGIN1_MANAGER_IFACE, "UnlockSession",
++                            g_variant_new ("(s)", session_id), NULL,
++                            G_DBUS_CALL_FLAGS_NONE, 5000, NULL,
++                            logind_unlock_cb, g_strdup (session_id));
++}
++
++/* ------------------------------------------------------------------ */
++/* Worker management                                                  */
++
++static void
++conv_kill_worker (Conversation *conv)
++{
++    if (conv->pid > 1)
++        kill (conv->pid, SIGTERM);
++}
++
++static gboolean
++conv_deadline_cb (gpointer user_data)
++{
++    Conversation *conv = user_data;
++    Channel *ch = conv->channel;
++    conv->deadline_source = NULL; /* this source is being removed */
++    g_warning ("conversation %s timed out, killing worker",
++               conv->service);
++    if (ch->client_conn != NULL) {
++        emit_verifier_signal (ch, "VerificationFailed",
++                              g_variant_new ("(s)", conv->service));
++        emit_verifier_signal (ch, "ConversationStopped",
++                              g_variant_new ("(s)", conv->service));
++    }
++    conv->done = TRUE;
++    conversation_cleanup (conv);
++    return G_SOURCE_REMOVE;
++}
++
++static void
++conversation_cleanup (Conversation *conv)
++{
++    if (conv->cleaned)
++        return;
++    conv->cleaned = TRUE;
++    if (conv->io_source != NULL) {
++        g_source_destroy (conv->io_source);
++        conv->io_source = NULL;
++    }
++    if (conv->child_watch != NULL) {
++        g_source_destroy (conv->child_watch);
++        conv->child_watch = NULL;
++    }
++    if (conv->deadline_source != NULL) {
++        g_source_destroy (conv->deadline_source);
++        conv->deadline_source = NULL;
++    }
++    if (conv->sock_fd >= 0) {
++        close (conv->sock_fd);
++        conv->sock_fd = -1;
++    }
++    if (conv->pid > 1) {
++        /* Reap avoidance: child watch removed above, so reap manually
++         * if it has exited; otherwise SIGTERM then SIGKILL. */
++        int status;
++        pid_t r = waitpid (conv->pid, &status, WNOHANG);
++        if (r == 0) {
++            kill (conv->pid, SIGTERM);
++            /* brief grace is handled by PDEATHSIG on daemon exit;
++             * a zombie here is reaped by SIGCHLD default? No: GLib
++             * child watches are removed, so waitpid blocking with
++             * timeout loop: */
++            for (int i = 0; i < 20; i++) {
++                if (waitpid (conv->pid, &status, WNOHANG) == conv->pid)
++                    break;
++                g_usleep (50 * 1000);
++            }
++            kill (conv->pid, SIGKILL);
++            waitpid (conv->pid, &status, 0);
++        }
++        conv->pid = -1;
++    }
++    g_hash_table_remove (conv->channel->conversations, conv->service);
++    g_string_free (conv->rxbuf, TRUE);
++    g_free (conv->service);
++    g_free (conv->pam_service);
++    g_free (conv);
++}
++
++static void
++conv_child_watch (GPid pid, gint status, gpointer data)
++{
++    Conversation *conv = data;
++    (void) pid; (void) status;
++    conv->child_watch = NULL; /* source auto-removed after dispatch */
++    if (!conv->done) {
++        conv->done = TRUE;
++        if (conv->channel->client_conn != NULL) {
++            emit_verifier_signal (conv->channel, "VerificationFailed",
++                                  g_variant_new ("(s)", conv->service));
++            emit_verifier_signal (conv->channel, "ConversationStopped",
++                                  g_variant_new ("(s)", conv->service));
++        }
++    }
++    conversation_cleanup (conv);
++}
++
++static gboolean
++conv_io_cb (int fd, GIOCondition condition, gpointer data)
++{
++    Conversation *conv = data;
++    Channel *ch = conv->channel;
++    (void) fd;
++
++    /* Data arriving together with HUP (worker wrote a result frame
++     * and exited immediately) must be read first: only treat HUP as
++     * EOF when no IN is pending, and re-check HUP after draining. */
++    if ((condition & (G_IO_HUP | G_IO_ERR)) && !(condition & G_IO_IN)) {
++        goto eof;
++    }
++    if (condition & G_IO_IN) {
++        char buf[4096];
++        ssize_t n = read (conv->sock_fd, buf, sizeof buf);
++        if (n <= 0)
++            goto eof;
++        g_string_append_len (conv->rxbuf, buf, (gsize) n);
++        /* Parse complete frames. */
++        while (conv->rxbuf->len >= 8) {
++            guint32 type32, len32;
++            memcpy (&type32, conv->rxbuf->str, 4);
++            memcpy (&len32, conv->rxbuf->str + 4, 4);
++            if (conv->rxbuf->len < 8 + (gsize) len32)
++                break;
++            char ftype = (char) (unsigned char) type32;
++            char *payload = g_malloc (len32 + 1);
++            memcpy (payload, conv->rxbuf->str + 8, len32);
++            payload[len32] = '\0';
++            g_string_erase (conv->rxbuf, 0, 8 + len32);
++
++            if (ftype == FRAME_READY) {
++                conv->started = TRUE;
++                if (ch->client_conn != NULL)
++                    emit_verifier_signal (ch, "ConversationStarted",
++                                          g_variant_new ("(s)", conv->service));
++            } else if (ftype == FRAME_PROMPT_OFF) {
++                conv->pending_answer = TRUE;
++                if (ch->client_conn != NULL)
++                    emit_verifier_signal (ch, "SecretInfoQuery",
++                                          g_variant_new ("(ss)", conv->service, payload));
++            } else if (ftype == FRAME_PROMPT_ON) {
++                conv->pending_answer = TRUE;
++                if (ch->client_conn != NULL)
++                    emit_verifier_signal (ch, "InfoQuery",
++                                          g_variant_new ("(ss)", conv->service, payload));
++            } else if (ftype == FRAME_TEXT_INFO) {
++                if (ch->client_conn != NULL)
++                    emit_verifier_signal (ch, "Info",
++                                          g_variant_new ("(ss)", conv->service, payload));
++                frame_write (conv->sock_fd, FRAME_ACK, NULL, 0);
++            } else if (ftype == FRAME_ERROR_MSG) {
++                if (ch->client_conn != NULL)
++                    emit_verifier_signal (ch, "Problem",
++                                          g_variant_new ("(ss)", conv->service, payload));
++                frame_write (conv->sock_fd, FRAME_ACK, NULL, 0);
++            } else if (ftype == FRAME_RESULT_OK) {
++                conv->done = TRUE;
++                if (ch->client_conn != NULL)
++                    emit_verifier_signal (ch, "VerificationComplete",
++                                          g_variant_new ("(s)", conv->service));
++                /* Load-bearing: Shell deactivates on logind Unlock. */
++                clear_pam_failures (ch->uid);
++                logind_unlock_session (ch->session_id);
++                wipe_free (payload, len32 + 1);
++                conversation_cleanup (conv);
++                channel_close (ch);
++                return G_SOURCE_REMOVE;
++            } else if (ftype == FRAME_RESULT_FAIL) {
++                conv->done = TRUE;
++                if (ch->client_conn != NULL) {
++                    emit_verifier_signal (ch, "VerificationFailed",
++                                          g_variant_new ("(s)", conv->service));
++                    emit_verifier_signal (ch, "ConversationStopped",
++                                          g_variant_new ("(s)", conv->service));
++                }
++                ch->failed_attempts++;
++                record_pam_failure (ch->uid);
++                gboolean close_channel = ch->failed_attempts >= MAX_FAILED_ATTEMPTS;
++                wipe_free (payload, len32 + 1);
++                conversation_cleanup (conv);
++                if (close_channel)
++                    channel_close (ch);
++                return G_SOURCE_REMOVE;
++            } else if (ftype == FRAME_RESULT_UNAVAIL) {
++                conv->done = TRUE;
++                if (ch->client_conn != NULL) {
++                    emit_verifier_signal (ch, "ServiceUnavailable",
++                                          g_variant_new ("(ss)", conv->service, payload));
++                    emit_verifier_signal (ch, "ConversationStopped",
++                                          g_variant_new ("(s)", conv->service));
++                }
++                wipe_free (payload, len32 + 1);
++                conversation_cleanup (conv);
++                return G_SOURCE_REMOVE;
++            }
++            wipe_free (payload, len32 + 1);
++            if (conv->done)
++                return G_SOURCE_REMOVE;
++        }
++        /* Drained available data; a HUP alongside it means the worker
++         * is gone with no complete frame pending — treat as EOF. */
++        if (condition & (G_IO_HUP | G_IO_ERR))
++            goto eof;
++    }
++    return G_SOURCE_CONTINUE;
++
++eof:
++    if (!conv->done) {
++        conv->done = TRUE;
++        if (ch->client_conn != NULL && conv->started) {
++            emit_verifier_signal (ch, "VerificationFailed",
++                                  g_variant_new ("(s)", conv->service));
++            emit_verifier_signal (ch, "ConversationStopped",
++                                  g_variant_new ("(s)", conv->service));
++        }
++    }
++    conversation_cleanup (conv);
++    return G_SOURCE_REMOVE;
++}
++
++static Conversation *
++spawn_worker (Channel *ch, const char *wire_service,
++              const char *pam_service)
++{
++    int sv[2];
++    if (socketpair (AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) < 0) {
++        g_warning ("socketpair failed: %s", g_strerror (errno));
++        return NULL;
++    }
++    pid_t daemon_pid = getpid (); /* captured pre-fork for the child check */
++    pid_t pid = fork ();
++    if (pid < 0) {
++        g_warning ("fork failed: %s", g_strerror (errno));
++        close (sv[0]);
++        close (sv[1]);
++        return NULL;
++    }
++    if (pid == 0) {
++        /* Child: PAM worker. Reset SIGTERM/SIGINT to default (the
++         * daemon's GLib unix-signal handlers are inherited across
++         * fork and would otherwise be the disposition until exec),
++         * then install PDEATHSIG and verify the parent is still the
++         * daemon: if the daemon died between fork() and prctl(),
++         * getppid() now names the reaper instead, and we must exit
++         * before doing anything (the classic PDEATHSIG race). */
++        /* Between fork and exec ONLY async-signal-safe calls: this
++         * process is multi-threaded (Qt main + GLib + watcher), so a
++         * libc allocating call (execl) can deadlock the child on a
++         * malloc lock held by another thread at fork time. Use the
++         * raw execve syscall with a stack argv and inherited environ;
++         * SIGPIPE ignoring moved into the worker entry point. */
++        signal (SIGTERM, SIG_DFL);
++        signal (SIGINT, SIG_DFL);
++        if (prctl (PR_SET_PDEATHSIG, SIGTERM) < 0)
++            syscall (SYS_exit, 1);
++        if (getppid () != daemon_pid)
++            syscall (SYS_exit, 1);
++        {
++            int out_fd = sv[1];
++            if (out_fd != WORKER_FD)
++                dup2 (out_fd, WORKER_FD);
++            if (sv[0] != WORKER_FD)
++                close (sv[0]);
++            if (out_fd != WORKER_FD)
++                close (out_fd);
++        }
++#ifdef __GLIBC__
++        closefrom (4); /* preserve stdio + WORKER_FD (3) */
++#else
++        for (int fd = 4; fd < 1024; fd++)
++            close (fd);
++#endif
++        {
++            char *wargv[] = { self_exe, "--gnome-worker",
++                              (char *) wire_service, (char *) pam_service,
++                              ch->username,
++                              (ch->tty && ch->tty[0]) ? ch->tty : (char *) "-",
++                              NULL };
++            syscall (SYS_execve, self_exe, wargv, environ);
++        }
++        syscall (SYS_exit, 127);
++    }
++    close (sv[1]);
++
++    Conversation *conv = g_new0 (Conversation, 1);
++    conv->channel = ch;
++    conv->service = g_strdup (wire_service);
++    conv->pam_service = g_strdup (pam_service);
++    conv->pid = pid;
++    conv->sock_fd = sv[0];
++    conv->rxbuf = g_string_new (NULL);
++    g_hash_table_insert (ch->conversations, conv->service, conv);
++    {
++        GSource *src = g_unix_fd_source_new (conv->sock_fd, G_IO_IN);
++#pragma GCC diagnostic push
++#pragma GCC diagnostic ignored "-Wcast-function-type"
++        g_source_set_callback (src, (GSourceFunc) conv_io_cb, conv, NULL);
++#pragma GCC diagnostic pop
++        conv->io_source = attach_source (src);
++    }
++    {
++        GSource *src = g_child_watch_source_new (pid);
++#pragma GCC diagnostic push
++#pragma GCC diagnostic ignored "-Wcast-function-type"
++        g_source_set_callback (src, (GSourceFunc) conv_child_watch, conv, NULL);
++#pragma GCC diagnostic pop
++        conv->child_watch = attach_source (src);
++    }
++    {
++        GSource *src = g_timeout_source_new_seconds (
++            opt.conversation_timeout_sec > 0 ? opt.conversation_timeout_sec
++                                             : CONVERSATION_TIMEOUT_SEC);
++        g_source_set_callback (src, (GSourceFunc) conv_deadline_cb, conv, NULL);
++        conv->deadline_source = attach_source (src);
++    }
++    return conv;
++}
++
++/* ------------------------------------------------------------------ */
++/* Channel lifecycle                                                  */
++
++static void
++channel_close (Channel *ch)
++{
++    if (ch == NULL || ch->session_id == NULL)
++        return;
++    bridge_emit ("channel-closed", (long) ch->pid);
++    /* Remove from the by-session map first (ownership of ch is there;
++     * channels are not refcounted elsewhere except callbacks during
++     * teardown, which are removed below before freeing). */
++    g_hash_table_remove (channels_by_session, ch->session_id);
++
++    if (ch->idle_source != NULL) {
++        g_source_destroy (ch->idle_source);
++        ch->idle_source = NULL;
++    }
++    /* Copy conversation list: cleanup removes from hash. */
++    GList *convs = g_hash_table_get_values (ch->conversations);
++    for (GList *l = convs; l != NULL; l = l->next) {
++        Conversation *conv = l->data;
++        conv_kill_worker (conv);
++    }
++    g_list_free (convs);
++    /* conversation_cleanup removes each from the hash (destroy fn is
++     * conversation_cleanup via hash table destroy below would double-
++     * free; instead drain manually): */
++    while (g_hash_table_size (ch->conversations) > 0) {
++        GHashTableIter iter;
++        gpointer key, val;
++        g_hash_table_iter_init (&iter, ch->conversations);
++        g_hash_table_iter_next (&iter, &key, &val);
++        Conversation *conv = val;
++        /* Prevent hash destroy-fn double cleanup: steal first. */
++        g_hash_table_steal (ch->conversations, key);
++        conversation_cleanup (conv);
++    }
++
++    if (ch->client_conn != NULL) {
++        g_signal_handlers_disconnect_by_data (ch->client_conn, ch);
++        g_dbus_connection_close_sync (ch->client_conn, NULL, NULL);
++        g_clear_object (&ch->client_conn);
++    }
++    if (ch->listener != NULL) {
++        g_socket_listener_close (ch->listener);
++        g_clear_object (&ch->listener);
++    }
++    g_free (ch->guid);
++    ch->guid = NULL;
++    if (ch->sock_path != NULL) {
++        unlink (ch->sock_path);
++        g_free (ch->sock_path);
++        ch->sock_path = NULL;
++    }
++    if (ch->observer != NULL)
++        g_clear_object (&ch->observer);
++    if (ch->pidfd >= 0)
++        close (ch->pidfd);
++    g_hash_table_destroy (ch->conversations);
++    g_free (ch->username);
++    g_free (ch->session_id);
++    g_free (ch->session_path);
++    g_free (ch->seat_name);
++    g_free (ch->tty);
++    g_free (ch);
++}
++
++static gboolean
++channel_idle_cb (gpointer data)
++{
++    Channel *ch = data;
++    ch->idle_source = NULL; /* this source is being removed */
++    g_debug ("channel for session %s idle, closing", ch->session_id);
++    channel_close (ch);
++    return G_SOURCE_REMOVE;
++}
++
++static void
++emit_verifier_signal (Channel *ch, const char *signal_name, GVariant *params)
++{
++    if (ch->client_conn == NULL)
++        return;
++    g_dbus_connection_emit_signal (ch->client_conn, NULL, SESSION_PATH,
++                                   VERIFIER_IFACE, signal_name, params,
++                                   NULL);
++}
++
++/* ------------------------------------------------------------------ */
++/* Rate limiting (per-uid channel creation)                           */
++
++static GHashTable *rate_by_uid; /* uid -> GArray of gint64 timestamps */
++
++static void
++array_free_wrapper (gpointer p)
++{
++    g_array_free ((GArray *) p, TRUE);
++}
++
++/* Per-UID PAM failure window, persists across channels so opening a
++ * fresh reauthentication channel cannot reset the attempt budget.
++ * Bounded: at most fail_limit useful entries per uid are kept (older
++ * entries are pruned on every access; an emptied entry is removed).
++ * In-memory only: a daemon restart clears it (documented residual —
++ * restarting the daemon requires root, i.e. already privileged). */
++static GHashTable *fail_by_uid; /* uid -> GArray<gint64> monotonic sec */
++
++/* Remove every timestamp at least window_sec old, preserving the
++ * relative order of the survivors and removing expired entries
++ * wherever they are in the array. Iterating backwards means each
++ * g_array_remove_index() only affects indices already examined.
++ * (The previous front-of-array loop used remove_index_fast(), which
++ * swaps the last — newest — element into slot 0; the loop then saw a
++ * recent timestamp at the front, stopped, and left other expired
++ * entries counted indefinitely once several had expired.) */
++static void
++prune_timestamps (GArray *arr, gint64 now, gint window_sec)
++{
++    for (gint i = (gint) arr->len - 1; i >= 0; i--) {
++        gint64 ts = g_array_index (arr, gint64, (guint) i);
++        if (now - ts >= window_sec)
++            g_array_remove_index (arr, (guint) i);
++    }
++}
++
++static gint
++prune_failures (uid_t uid)
++{
++    GArray *arr = g_hash_table_lookup (fail_by_uid, GUINT_TO_POINTER (uid));
++    if (arr == NULL)
++        return 0;
++    gint64 now = g_get_monotonic_time () / 1000000;
++    gint window = opt.fail_window_sec > 0 ? opt.fail_window_sec : 120;
++    prune_timestamps (arr, now, window);
++    gint count = (gint) arr->len;
++    if (count == 0)
++        g_hash_table_remove (fail_by_uid, GUINT_TO_POINTER (uid));
++    return count;
++}
++
++static gboolean
++fail_limit_reached (uid_t uid)
++{
++    gint limit = opt.fail_limit > 0 ? opt.fail_limit : MAX_FAILED_ATTEMPTS;
++    gint count = prune_failures (uid);
++    g_debug ("fail check uid=%u count=%d limit=%d window=%d",
++             (guint) uid, count, limit, opt.fail_window_sec);
++    return count >= limit;
++}
++
++static void
++record_pam_failure (uid_t uid)
++{
++    gint64 now = g_get_monotonic_time () / 1000000;
++    GArray *arr = g_hash_table_lookup (fail_by_uid, GUINT_TO_POINTER (uid));
++    if (arr == NULL) {
++        arr = g_array_new (FALSE, FALSE, sizeof (gint64));
++        g_hash_table_insert (fail_by_uid, GUINT_TO_POINTER (uid), arr);
++    }
++    /* Prune first so the array stays bounded by the window length. */
++    (void) prune_failures (uid);
++    arr = g_hash_table_lookup (fail_by_uid, GUINT_TO_POINTER (uid));
++    if (arr == NULL) {
++        arr = g_array_new (FALSE, FALSE, sizeof (gint64));
++        g_hash_table_insert (fail_by_uid, GUINT_TO_POINTER (uid), arr);
++    }
++    if (arr->len < 64)
++        g_array_append_val (arr, now);
++    g_debug ("pam failure recorded uid=%u count=%u",
++             (guint) uid, arr->len);
++}
++
++static void
++clear_pam_failures (uid_t uid)
++{
++    g_hash_table_remove (fail_by_uid, GUINT_TO_POINTER (uid));
++}
++
++static gboolean
++rate_limit_ok (uid_t uid)
++{
++    gint64 now = g_get_monotonic_time () / 1000000;
++    gint window = opt.rate_window_sec > 0 ? opt.rate_window_sec : 60;
++    GArray *arr = g_hash_table_lookup (rate_by_uid, GUINT_TO_POINTER (uid));
++    if (arr != NULL) {
++        prune_timestamps (arr, now, window);
++        if (arr->len == 0) {
++            /* Drop the emptied entry (recreated below if the attempt
++             * is admitted) so the table is bounded by UIDs with
++             * recent activity, not every UID ever seen. */
++            g_hash_table_remove (rate_by_uid, GUINT_TO_POINTER (uid));
++            arr = NULL;
++        }
++    }
++    if (arr != NULL && arr->len >= RATE_LIMIT_PER_MIN)
++        return FALSE;
++    if (arr == NULL) {
++        arr = g_array_new (FALSE, FALSE, sizeof (gint64));
++        g_hash_table_insert (rate_by_uid, GUINT_TO_POINTER (uid), arr);
++    }
++    g_array_append_val (arr, now);
++    return TRUE;
++}
++
++/* ------------------------------------------------------------------ */
++/* UserVerifier (private bus)                                         */
++
++static const char *daemon_only_services[] = {
++    "gdm-autologin", "gdm-direct-login", "gdm-launch-environment", NULL
++};
++
++static gboolean
++service_allowed (const char *service)
++{
++    if (service == NULL || strchr (service, '/') != NULL)
++        return FALSE;
++    if (g_ascii_strncasecmp (service, "gdm-", 4) != 0)
++        return FALSE;
++    for (int i = 0; daemon_only_services[i] != NULL; i++) {
++        if (g_ascii_strcasecmp (service, daemon_only_services[i]) == 0)
++            return FALSE;
++    }
++    return TRUE;
++}
++
++static Conversation *
++find_conversation (Channel *ch, const char *service)
++{
++    return g_hash_table_lookup (ch->conversations, service);
++}
++
++static void
++verifier_method_call (GDBusConnection *conn, const char *sender,
++                      const char *object_path, const char *interface_name,
++                      const char *method_name, GVariant *parameters,
++                      GDBusMethodInvocation *invocation, gpointer user_data)
++{
++    Channel *ch = user_data;
++    (void) conn; (void) sender; (void) object_path; (void) interface_name;
++
++    if (g_strcmp0 (method_name, "EnableExtensions") == 0) {
++        /* Accept any extension list; export optional interfaces on
++         * demand. Password mechanism needs neither. */
++        GVariant *arr = g_variant_get_child_value (parameters, 0);
++        GVariantIter iter;
++        g_variant_iter_init (&iter, arr);
++        const char *ext;
++        while (g_variant_iter_next (&iter, "&s", &ext)) {
++            /* Registration happens in the connection handler below via
++             * the channel's stored preference list; here we only record
++             * that extensions were enabled. Actual export is done when
++             * the client connects (see accept logic) — for simplicity
++             * and protocol compatibility we accept-and-ignore. */
++            (void) ext;
++        }
++        g_variant_unref (arr);
++        g_dbus_method_invocation_return_value (invocation, NULL);
++        return;
++    }
++
++    if (g_strcmp0 (method_name, "Cancel") == 0) {
++        GList *convs = g_hash_table_get_values (ch->conversations);
++        for (GList *l = convs; l != NULL; l = l->next) {
++            Conversation *conv = l->data;
++            /* Mark done first: the worker's subsequent exit/EOF must
++             * not emit a spurious VerificationFailed (GDM emits only
++             * ConversationStopped on cancel). Cleanup below kills and
++             * reaps the worker synchronously and removes the
++             * conversation from the hash immediately. */
++            if (ch->client_conn != NULL)
++                emit_verifier_signal (ch, "ConversationStopped",
++                                      g_variant_new ("(s)", conv->service));
++            conv->done = TRUE;
++            conversation_cleanup (conv);
++        }
++        g_list_free (convs);
++        g_dbus_method_invocation_return_value (invocation, NULL);
++        return;
++    }
++
++    if (g_strcmp0 (method_name, "AnswerQuery") == 0) {
++        const char *service, *answer;
++        g_variant_get (parameters, "(&s&s)", &service, &answer);
++        Conversation *conv = find_conversation (ch, service);
++        if (conv == NULL || !conv->pending_answer || conv->sock_fd < 0) {
++            g_dbus_method_invocation_return_error (invocation,
++                G_DBUS_ERROR, G_DBUS_ERROR_FAILED, "no pending question");
++            return;
++        }
++        conv->pending_answer = FALSE;
++        gsize alen = strlen (answer);
++        char *copy = g_malloc (alen + 1);
++        memcpy (copy, answer, alen + 1);
++        frame_write (conv->sock_fd, FRAME_ANSWER, copy, alen);
++        wipe_free (copy, alen + 1);
++        g_dbus_method_invocation_return_value (invocation, NULL);
++        return;
++    }
++
++    if (g_strcmp0 (method_name, "BeginVerification") == 0 ||
++        g_strcmp0 (method_name, "BeginVerificationForUser") == 0) {
++        const char *service;
++        const char *username = ch->username;
++        if (g_strcmp0 (method_name, "BeginVerificationForUser") == 0) {
++            g_variant_get (parameters, "(&s&s)", &service, &username);
++            uid_t uname_uid;
++            if (!lookup_uid_for_username (username, &uname_uid) ||
++                uname_uid != ch->uid) {
++                g_dbus_method_invocation_return_error (invocation,
++                    G_DBUS_ERROR, G_DBUS_ERROR_ACCESS_DENIED,
++                    "username does not match channel owner");
++                return;
++            }
++        } else {
++            g_variant_get (parameters, "(&s)", &service);
++        }
++
++        if (!sender_is_alive (ch)) {
++            g_dbus_method_invocation_return_error (invocation,
++                G_DBUS_ERROR, G_DBUS_ERROR_ACCESS_DENIED,
++                "channel sender is gone");
++            return;
++        }
++        if (!service_allowed (service)) {
++            g_dbus_method_invocation_return_error (invocation,
++                G_DBUS_ERROR, G_DBUS_ERROR_ACCESS_DENIED,
++                "Clients may not start service");
++            return;
++        }
++        const char *pam_service = NULL;
++        if (g_strcmp0 (service, "gdm-password") == 0) {
++            pam_service = opt.pam_service_password;
++        } else {
++            /* MVP: fingerprint/smartcard/unknown gdm-* mechanisms are
++             * reported unavailable so Shell falls back to password. */
++            g_dbus_method_invocation_return_error (invocation,
++                service_unavailable_quark (), 0,
++                "mechanism not available in compat MVP");
++            return;
++        }
++        if (fail_limit_reached (ch->uid)) {
++            /* No PAM attempt is made (and none recorded), so the
++             * window drains in bounded time and legitimate recovery
++             * is always possible after the cooldown. */
++            g_dbus_method_invocation_return_error (invocation,
++                G_DBUS_ERROR, G_DBUS_ERROR_FAILED,
++                "too many failed authentication attempts");
++            return;
++        }
++        if (find_conversation (ch, service) != NULL ||
++            g_hash_table_size (ch->conversations) >= MAX_CONVERSATIONS_PER_CHANNEL) {
++            g_dbus_method_invocation_return_error (invocation,
++                G_DBUS_ERROR, G_DBUS_ERROR_SPAWN_FAILED,
++                "Could not create authentication helper process");
++            return;
++        }
++        Conversation *conv = spawn_worker (ch, service, pam_service);
++        if (conv == NULL) {
++            g_dbus_method_invocation_return_error (invocation,
++                G_DBUS_ERROR, G_DBUS_ERROR_SPAWN_FAILED,
++                "Could not create authentication helper process");
++            return;
++        }
++        g_dbus_method_invocation_return_value (invocation, NULL);
++        return;
++    }
++
++    g_dbus_method_invocation_return_error (invocation,
++        G_DBUS_ERROR, G_DBUS_ERROR_UNKNOWN_METHOD,
++        "no such method");
++}
++
++static GVariant *
++verifier_get_property (GDBusConnection *conn, const char *sender,
++                       const char *object_path, const char *interface_name,
++                       const char *property_name,
++                       GError **error, gpointer user_data)
++{
++    (void) conn; (void) sender; (void) object_path; (void) interface_name;
++    (void) user_data;
++    g_set_error (error, G_DBUS_ERROR, G_DBUS_ERROR_UNKNOWN_PROPERTY,
++                 "unknown property %s", property_name);
++    return NULL;
++}
++
++static GDBusInterfaceVTable verifier_vtable = {
++    .method_call = verifier_method_call,
++    .get_property = verifier_get_property,
++};
++
++static void
++choice_method_call (GDBusConnection *conn, const char *sender,
++                    const char *object_path, const char *interface_name,
++                    const char *method_name, GVariant *parameters,
++                    GDBusMethodInvocation *invocation, gpointer user_data)
++{
++    Channel *ch = user_data;
++    (void) conn; (void) sender; (void) object_path; (void) interface_name;
++    if (g_strcmp0 (method_name, "SelectChoice") == 0) {
++        const char *service, *choice;
++        g_variant_get (parameters, "(&s&s)", &service, &choice);
++        Conversation *conv = find_conversation (ch, service);
++        if (conv == NULL || conv->sock_fd < 0) {
++            g_dbus_method_invocation_return_error (invocation,
++                G_DBUS_ERROR, G_DBUS_ERROR_FAILED, "no pending question");
++            return;
++        }
++        frame_write (conv->sock_fd, FRAME_ANSWER, choice, strlen (choice));
++        conv->pending_answer = FALSE;
++        g_dbus_method_invocation_return_value (invocation, NULL);
++        return;
++    }
++    g_dbus_method_invocation_return_error (invocation,
++        G_DBUS_ERROR, G_DBUS_ERROR_UNKNOWN_METHOD, "no such method");
++}
++
++static const GDBusInterfaceVTable choice_vtable = {
++    .method_call = choice_method_call,
++};
++
++static void
++customjson_method_call (GDBusConnection *conn, const char *sender,
++                        const char *object_path, const char *interface_name,
++                        const char *method_name, GVariant *parameters,
++                        GDBusMethodInvocation *invocation, gpointer user_data)
++{
++    Channel *ch = user_data;
++    (void) conn; (void) sender; (void) object_path; (void) interface_name;
++    if (g_strcmp0 (method_name, "Reply") == 0) {
++        const char *service, *reply;
++        g_variant_get (parameters, "(&s&s)", &service, &reply);
++        Conversation *conv = find_conversation (ch, service);
++        if (conv == NULL || conv->sock_fd < 0) {
++            g_dbus_method_invocation_return_error (invocation,
++                G_DBUS_ERROR, G_DBUS_ERROR_FAILED, "no pending question");
++            return;
++        }
++        frame_write (conv->sock_fd, FRAME_ANSWER, reply, strlen (reply));
++        conv->pending_answer = FALSE;
++        g_dbus_method_invocation_return_value (invocation, NULL);
++        return;
++    }
++    if (g_strcmp0 (method_name, "ReportError") == 0) {
++        const char *service, *errmsg;
++        g_variant_get (parameters, "(&s&s)", &service, &errmsg);
++        Conversation *conv = find_conversation (ch, service);
++        g_dbus_method_invocation_return_value (invocation, NULL);
++        if (conv != NULL) {
++            conv_kill_worker (conv);
++            if (ch->client_conn != NULL) {
++                emit_verifier_signal (ch, "VerificationFailed",
++                                      g_variant_new ("(s)", service));
++                emit_verifier_signal (ch, "ConversationStopped",
++                                      g_variant_new ("(s)", service));
++            }
++        }
++        (void) errmsg;
++        return;
++    }
++    g_dbus_method_invocation_return_error (invocation,
++        G_DBUS_ERROR, G_DBUS_ERROR_UNKNOWN_METHOD, "no such method");
++}
++
++static const GDBusInterfaceVTable customjson_vtable = {
++    .method_call = customjson_method_call,
++};
++
++/* Private-bus connection handling ------------------------------------ */
++
++static gboolean
++auth_observer_cb (GDBusAuthObserver *observer, GIOStream *stream,
++                  GCredentials *credentials, gpointer user_data)
++{
++    (void) observer; (void) stream;
++    Channel *ch = user_data;
++    uid_t uid = g_credentials_get_unix_user (credentials, NULL);
++    pid_t pid = g_credentials_get_unix_pid (credentials, NULL);
++    if (uid != ch->uid || pid != ch->pid)
++        return FALSE;
++    if (compat_proc_starttime (pid) != ch->starttime)
++        return FALSE;
++    if (compat_pidfd_exited (ch->pidfd))
++        return FALSE;
++    return TRUE;
++}
++
++static void
++client_closed_cb (GDBusConnection *conn, gboolean remote_peer_vanished,
++                  GError *error, gpointer user_data)
++{
++    (void) conn; (void) remote_peer_vanished; (void) error;
++    Channel *ch = user_data;
++    g_debug ("channel %" G_GUINT64_FORMAT " client disconnected", ch->id);
++    channel_close (ch);
++}
++
++static void
++channel_conn_ready_cb (GObject *source, GAsyncResult *result, gpointer data)
++{
++    (void) source;
++    Channel *ch = data;
++    GError *error = NULL;
++    GDBusConnection *conn =
++        g_dbus_connection_new_finish (result, &error);
++    if (conn == NULL) {
++        /* Authentication failed (the observer rejected the peer) or
++         * the peer vanished during the handshake. */
++        g_debug ("channel %" G_GUINT64_FORMAT " authentication rejected: %s",
++                 ch->id, error ? error->message : "unknown");
++        g_clear_error (&error);
++        return;
++    }
++    if (ch->accepted) {
++        g_dbus_connection_close_sync (conn, NULL, NULL);
++        g_object_unref (conn);
++        return;
++    }
++    ch->accepted = TRUE;
++    ch->client_conn = g_object_ref (conn);
++
++    /* Parse once, never unref: registered objects reference the
++     * interface infos owned by the node. */
++    static GDBusNodeInfo *session_node = NULL;
++    if (session_node == NULL)
++        session_node = g_dbus_node_info_new_for_xml (SESSION_XML, NULL);
++    const GDBusInterfaceInfo *vinfo =
++        g_dbus_node_info_lookup_interface (session_node, VERIFIER_IFACE);
++    ch->verifier_reg = g_dbus_connection_register_object (
++        conn, SESSION_PATH, (GDBusInterfaceInfo *) vinfo,
++        &verifier_vtable, ch, NULL, NULL);
++    const GDBusInterfaceInfo *cinfo =
++        g_dbus_node_info_lookup_interface (session_node, CHOICELIST_IFACE);
++    ch->choice_reg = g_dbus_connection_register_object (
++        conn, SESSION_PATH, (GDBusInterfaceInfo *) cinfo,
++        &choice_vtable, ch, NULL, NULL);
++    const GDBusInterfaceInfo *jinfo =
++        g_dbus_node_info_lookup_interface (session_node, CUSTOMJSON_IFACE);
++    ch->customjson_reg = g_dbus_connection_register_object (
++        conn, SESSION_PATH, (GDBusInterfaceInfo *) jinfo,
++        &customjson_vtable, ch, NULL, NULL);
++
++    g_signal_connect (conn, "closed", G_CALLBACK (client_closed_cb), ch);
++    g_debug ("channel %" G_GUINT64_FORMAT " accepted from pid %d",
++             ch->id, (int) ch->pid);
++    /* Objects are registered; now let queued client messages dispatch
++     * (connection was created with DELAY_MESSAGE_PROCESSING so a fast
++     * client cannot race registration — GDBusServer provided this
++     * ordering implicitly, the manual listener must request it). */
++    g_dbus_connection_start_message_processing (conn);
++    g_object_unref (conn);
++}
++
++static void
++channel_accept_cb (GObject *source, GAsyncResult *result, gpointer data)
++{
++    (void) source;
++    Channel *ch = data;
++    GError *error = NULL;
++    GSocketConnection *stream =
++        g_socket_listener_accept_finish (ch->listener, result, NULL, &error);
++    if (stream == NULL) {
++        g_debug ("channel %" G_GUINT64_FORMAT " accept failed: %s",
++                 ch->id, error ? error->message : "unknown");
++        g_clear_error (&error);
++        return;
++    }
++    /* Single-client channel: stop listening immediately. */
++    g_socket_listener_close (ch->listener);
++    g_clear_object (&ch->listener);
++
++    g_dbus_connection_new (G_IO_STREAM (stream), ch->guid,
++                           G_DBUS_CONNECTION_FLAGS_AUTHENTICATION_SERVER |
++                           G_DBUS_CONNECTION_FLAGS_DELAY_MESSAGE_PROCESSING,
++                           ch->observer, NULL, channel_conn_ready_cb, ch);
++    g_object_unref (stream);
++}
++
++/* ------------------------------------------------------------------ */
++/* Manager (system bus)                                               */
++
++static void
++return_access_denied (GDBusMethodInvocation *invocation, const char *msg)
++{
++    g_dbus_method_invocation_return_error (invocation,
++        G_DBUS_ERROR, G_DBUS_ERROR_ACCESS_DENIED, "%s", msg);
++}
++
++static void
++manager_method_call (GDBusConnection *conn, const char *sender,
++                     const char *object_path, const char *interface_name,
++                     const char *method_name, GVariant *parameters,
++                     GDBusMethodInvocation *invocation, gpointer user_data)
++{
++    (void) conn; (void) object_path; (void) interface_name; (void) user_data;
++
++    if (g_strcmp0 (method_name, "RegisterSession") == 0 ||
++        g_strcmp0 (method_name, "RegisterDisplay") == 0) {
++        g_dbus_method_invocation_return_value (invocation, NULL);
++        return;
++    }
++    if (g_strcmp0 (method_name, "OpenSession") == 0) {
++        return_access_denied (invocation,
++                              "OpenSession is not supported by sddm-gnome-compat");
++        return;
++    }
++    if (g_strcmp0 (method_name, "OpenReauthenticationChannel") != 0) {
++        g_dbus_method_invocation_return_error (invocation,
++            G_DBUS_ERROR, G_DBUS_ERROR_UNKNOWN_METHOD, "no such method");
++        return;
++    }
++
++    const char *username = NULL;
++    g_variant_get (parameters, "(&s)", &username);
++
++    pid_t pid = -1;
++    uid_t uid = (uid_t) -1;
++    if (!get_peer_pid_uid (system_conn, sender, &pid, &uid)) {
++        return_access_denied (invocation, "cannot determine caller credentials");
++        return;
++    }
++    uid_t want_uid;
++    if (!lookup_uid_for_username (username, &want_uid) || want_uid != uid) {
++        return_access_denied (invocation, "username does not match caller");
++        return;
++    }
++    if (!rate_limit_ok (uid)) {
++        g_dbus_method_invocation_return_error (invocation,
++            G_DBUS_ERROR, G_DBUS_ERROR_FAILED,
++            "too many reauthentication channels");
++        return;
++    }
++    if (g_hash_table_size (channels_by_session) >= MAX_CHANNELS) {
++        g_dbus_method_invocation_return_error (invocation,
++            G_DBUS_ERROR, G_DBUS_ERROR_FAILED, "too many channels");
++        return;
++    }
++
++    int pidfd = compat_pidfd_open (pid);
++    if (pidfd < 0) {
++        return_access_denied (invocation, "cannot open pidfd for caller");
++        return;
++    }
++    guint64 starttime = compat_proc_starttime (pid);
++
++    ResolvedSession rs = { 0 };
++    if (!resolve_sender_session (pid, uid, &rs)) {
++        close (pidfd);
++        return_access_denied (invocation,
++                              "no graphical session for caller");
++        return;
++    }
++    if (compat_pidfd_exited (pidfd) ||
++        compat_proc_starttime (pid) != starttime) {
++        close (pidfd);
++        resolved_session_clear (&rs);
++        return_access_denied (invocation, "caller exited during validation");
++        return;
++    }
++
++    /* One active channel per logind session. */
++    Channel *existing = g_hash_table_lookup (channels_by_session, rs.session_id);
++    if (existing != NULL)
++        channel_close (existing);
++
++    Channel *ch = g_new0 (Channel, 1);
++    ch->id = next_channel_id++;
++    ch->username = g_strdup (username);
++    ch->uid = uid;
++    ch->pid = pid;
++    ch->pidfd = pidfd;
++    ch->starttime = starttime;
++    ch->session_id = rs.session_id; rs.session_id = NULL;
++    ch->session_path = rs.session_path; rs.session_path = NULL;
++    ch->seat_name = rs.seat_name; rs.seat_name = NULL;
++    ch->tty = rs.tty; rs.tty = NULL;
++    ch->conversations = g_hash_table_new_full (g_str_hash, g_str_equal,
++                                               NULL, NULL);
++    ch->created_mono = g_get_monotonic_time ();
++
++    GError *error = NULL;
++    GDBusAuthObserver *observer = g_dbus_auth_observer_new ();
++    g_signal_connect (observer, "authorize-authenticated-peer",
++                      G_CALLBACK (auth_observer_cb), ch);
++    ch->observer = observer; /* owned by channel, unref'd in channel_close */
++
++    /* Manual listening socket instead of GDBusServer: accepted
++     * connections must dispatch on this thread's GMainContext.
++     * GDBusServer-created connections dispatch on the default
++     * context, which the Qt main thread also iterates, putting
++     * verifier/conversation dispatch on the wrong thread (found by
++     * the integrated test suite: concurrent dispatch corrupted
++     * channel state). Binding by hand also lets us chown/chmod
++     * fail-closed before listen(), tighter than the old flow. */
++    char *guid = g_dbus_generate_guid ();
++    for (int attempt = 0; attempt < 100 && ch->sock_path == NULL; attempt++) {
++        char *candidate =
++            g_strdup_printf ("%s/dbus-%08x", opt.runtime_dir, g_random_int ());
++        if (access (candidate, F_OK) != 0)
++            ch->sock_path = candidate;
++        else
++            g_free (candidate);
++    }
++    GSocket *listen_sock = NULL;
++    gboolean bound = FALSE;
++    if (ch->sock_path != NULL) {
++        listen_sock = g_socket_new (AF_UNIX, (GSocketType) SOCK_STREAM, 0, &error);
++        if (listen_sock != NULL) {
++            GSocketAddress *addr = g_unix_socket_address_new (ch->sock_path);
++            bound = g_socket_bind (listen_sock, addr, FALSE, &error);
++            g_object_unref (addr);
++        }
++    }
++    if (!bound) {
++        g_warning ("failed to create private socket: %s",
++                   error ? error->message : "no unique path");
++        g_clear_error (&error);
++        if (listen_sock != NULL) {
++            g_socket_close (listen_sock, NULL);
++            g_clear_object (&listen_sock);
++        }
++        g_free (ch->sock_path);
++        ch->sock_path = NULL;
++        g_clear_object (&ch->observer);
++        g_free (guid);
++        close (pidfd);
++        g_hash_table_destroy (ch->conversations);
++        g_free (ch->username);
++        g_free (ch->session_id);
++        g_free (ch->session_path);
++        g_free (ch->seat_name);
++        g_free (ch->tty);
++        g_free (ch);
++        resolved_session_clear (&rs);
++        g_dbus_method_invocation_return_error (invocation,
++            G_DBUS_ERROR, G_DBUS_ERROR_FAILED,
++            "could not create reauthentication channel");
++        return;
++    }
++    {
++        /* Narrowest fs permissions compatible with the legitimate
++         * client (gnome-shell, running as the channel user): socket
++         * owned by that uid, owner-only. GDM uses 0666 + observer
++         * checks; chown+0600 adds a filesystem layer underneath the
++         * (unchanged) pid/uid/starttime observer checks.
++         * Fail closed: both operations are checked, and unless both
++         * succeed the channel is torn down (socket unlinked) and no
++         * address is returned. Accepting starts only after listen,
++         * which happens after this succeeds. */
++        gboolean socket_secured = FALSE;
++        gint socket_errno = 0;
++        {
++            const char *sock_path = ch->sock_path;
++            gint chown_rc;
++#ifdef COMPAT_TESTING
++            const char *perm_fail = g_getenv ("COMPAT_TEST_SOCKET_PERM_FAIL");
++            if (perm_fail != NULL && g_strcmp0 (perm_fail, "chown") == 0) {
++                errno = EACCES;
++                chown_rc = -1;
++            } else
++#endif
++            chown_rc = chown (sock_path, ch->uid, (gid_t) -1);
++            gint chmod_rc = -1;
++            if (chown_rc == 0) {
++#ifdef COMPAT_TESTING
++                if (perm_fail != NULL &&
++                    g_strcmp0 (perm_fail, "chmod") == 0) {
++                    errno = EACCES;
++                    chmod_rc = -1;
++                } else
++#endif
++                chmod_rc = g_chmod (sock_path, 0600);
++            }
++            if (chown_rc == 0 && chmod_rc == 0)
++                socket_secured = TRUE;
++            else
++                socket_errno = errno;
++        }
++        if (!socket_secured) {
++            g_warning ("refusing insecure private socket for uid %u: %s",
++                       (guint) ch->uid,
++                       socket_errno != 0 ? g_strerror (socket_errno)
++                                         : "no socket path");
++            g_free (guid);
++            g_socket_close (listen_sock, NULL);
++            g_clear_object (&listen_sock);
++            channel_close (ch);
++            resolved_session_clear (&rs);
++            g_dbus_method_invocation_return_error (invocation,
++                G_DBUS_ERROR, G_DBUS_ERROR_FAILED,
++                "could not secure reauthentication channel");
++            return;
++        }
++    }
++    if (!g_socket_listen (listen_sock, &error)) {
++        g_warning ("failed to listen on private socket: %s",
++                   error ? error->message : "unknown");
++        g_clear_error (&error);
++        g_socket_close (listen_sock, NULL);
++        g_clear_object (&listen_sock);
++        g_free (guid);
++        channel_close (ch);
++        resolved_session_clear (&rs);
++        g_dbus_method_invocation_return_error (invocation,
++            G_DBUS_ERROR, G_DBUS_ERROR_FAILED,
++            "could not create reauthentication channel");
++        return;
++    }
++    ch->listener = g_socket_listener_new ();
++    if (!g_socket_listener_add_socket (ch->listener, listen_sock, NULL, &error)) {
++        g_warning ("failed to register private listener: %s",
++                   error ? error->message : "unknown");
++        g_clear_error (&error);
++        g_socket_close (listen_sock, NULL);
++        g_clear_object (&listen_sock);
++        g_clear_object (&ch->listener);
++        g_free (guid);
++        channel_close (ch);
++        resolved_session_clear (&rs);
++        g_dbus_method_invocation_return_error (invocation,
++            G_DBUS_ERROR, G_DBUS_ERROR_FAILED,
++            "could not create reauthentication channel");
++        return;
++    }
++    /* Listener holds its own socket reference now. */
++    g_clear_object (&listen_sock);
++    ch->guid = guid; /* channel owns it from here on */
++    g_socket_listener_accept_async (ch->listener, NULL, channel_accept_cb, ch);
++
++    g_hash_table_insert (channels_by_session, ch->session_id, ch);
++    bridge_emit ("channel-opened", (long) pid);
++    {
++        GSource *src = g_timeout_source_new_seconds (CHANNEL_IDLE_TIMEOUT_SEC);
++        g_source_set_callback (src, (GSourceFunc) channel_idle_cb, ch, NULL);
++        ch->idle_source = attach_source (src);
++    }
++
++    char *addr_copy = g_strdup_printf ("unix:path=%s,guid=%s",
++                                       ch->sock_path, guid);
++    g_dbus_method_invocation_return_value (invocation,
++                                           g_variant_new ("(s)", addr_copy));
++    g_free (addr_copy);
++    g_debug ("channel %" G_GUINT64_FORMAT " opened for user %s session %s",
++             ch->id, username, ch->session_id);
++}
++
++static GVariant *
++manager_get_property (GDBusConnection *conn, const char *sender,
++                      const char *object_path, const char *interface_name,
++                      const char *property_name,
++                      GError **error, gpointer user_data)
++{
++    (void) conn; (void) sender; (void) object_path; (void) interface_name;
++    (void) user_data;
++    if (g_strcmp0 (property_name, "Version") == 0)
++        return g_variant_new_string (COMPAT_VERSION);
++    g_set_error (error, G_DBUS_ERROR, G_DBUS_ERROR_UNKNOWN_PROPERTY,
++                 "unknown property %s", property_name);
++    return NULL;
++}
++
++static const GDBusInterfaceVTable manager_vtable = {
++    .method_call = manager_method_call,
++    .get_property = manager_get_property,
++};
++
++/* ------------------------------------------------------------------ */
++/* LocalDisplayFactory (system bus)                                   */
++
++static gboolean
++sddm_switch_to_greeter (const char *seat_name)
++{
++    char *path = g_strdup_printf ("/org/freedesktop/DisplayManager/Seat%s",
++                                  seat_name + strlen ("seat"));
++    GVariant *reply = system_call (SDDM_NAME, path, SDDM_SEAT_IFACE,
++                                   "SwitchToGreeter", NULL, NULL);
++    g_free (path);
++    if (reply == NULL)
++        return FALSE;
++    g_variant_unref (reply);
++    return TRUE;
++}
++
++static void
++factory_method_call (GDBusConnection *conn, const char *sender,
++                     const char *object_path, const char *interface_name,
++                     const char *method_name, GVariant *parameters,
++                     GDBusMethodInvocation *invocation, gpointer user_data)
++{
++    (void) object_path; (void) interface_name; (void) user_data;
++
++    pid_t pid = -1;
++    uid_t uid = (uid_t) -1;
++    if (!get_peer_pid_uid (system_conn, sender, &pid, &uid)) {
++        return_access_denied (invocation, "cannot determine caller credentials");
++        return;
++    }
++    if (g_strcmp0 (method_name, "CreateUserDisplay") == 0 ||
++        g_strcmp0 (method_name, "DestroyUserDisplay") == 0) {
++        const char *user = NULL;
++        g_variant_get (parameters, "(&s)", &user);
++        uid_t want_uid;
++        if (!lookup_uid_for_username (user, &want_uid) || want_uid != uid) {
++            return_access_denied (invocation, "user does not match caller");
++            return;
++        }
++        if (g_strcmp0 (method_name, "DestroyUserDisplay") == 0) {
++            /* SDDM has no per-user display destroy; switching to the
++             * greeter is the closest supported equivalent and is a
++             * no-op concern for switch-user flows. */
++            g_dbus_method_invocation_return_value (invocation, NULL);
++            return;
++        }
++    }
++
++    ResolvedSession rs = { 0 };
++    if (!resolve_sender_session (pid, uid, &rs)) {
++        return_access_denied (invocation, "no graphical session for caller");
++        (void) conn;
++        return;
++    }
++    gboolean ok = sddm_switch_to_greeter (rs.seat_name);
++    resolved_session_clear (&rs);
++    if (!ok) {
++        g_dbus_method_invocation_return_error (invocation,
++            G_DBUS_ERROR, G_DBUS_ERROR_FAILED,
++            "failed to switch to greeter via SDDM");
++        return;
++    }
++    if (g_strcmp0 (method_name, "CreateTransientDisplay") == 0) {
++        g_dbus_method_invocation_return_value (
++            invocation,
++            g_variant_new ("(o)", "/org/gnome/DisplayManager/Displays/0"));
++    } else {
++        g_dbus_method_invocation_return_value (invocation, NULL);
++    }
++}
++
++static const GDBusInterfaceVTable factory_vtable = {
++    .method_call = factory_method_call,
++};
++
++
++/* ------------------------------------------------------------------ */
++/* Subsystem lifecycle (embedded in the SDDM daemon, GLib thread)     */
++/*                                                                    */
++/* Replaces the standalone daemon's main(): no signal handlers here   */
++/* (SDDM's SignalHandler owns SIGINT/SIGTERM and drives             */
++/* QCoreApplication::quit; DaemonApp then calls gnome_compat_stop).  */
++/* All state below is touched only on the GLib thread, except the    */
++/* start/stop entry points and the bridge callback globals (set      */
++/* before the thread starts, read-only afterwards).                  */
++
++struct GnomeCompat {
++    pthread_t thread;
++    gboolean thread_started;
++};
++
++static struct GnomeCompat compat_instance;
++static GnomeCompatEventCb bridge_cb_fn = NULL;
++static void *bridge_cb_data = NULL;
++static guint name_owner_id = 0;
++static guint manager_reg_id = 0;
++static guint factory_reg_id = 0;
++
++static void
++bridge_emit (const char *event, long peer_pid)
++{
++    if (bridge_cb_fn != NULL)
++        bridge_cb_fn (bridge_cb_data, event, peer_pid);
++}
++
++static void
++name_acquired_cb (GDBusConnection *conn, const char *name, gpointer data)
++{
++    (void) conn; (void) name; (void) data;
++    g_message ("owning %s", COMPAT_NAME);
++    bridge_emit ("name-acquired", 0);
++}
++
++static void
++name_lost_cb (GDBusConnection *conn, const char *name, gpointer data)
++{
++    (void) conn; (void) name; (void) data;
++    /* Integrated daemon keeps running without the lock service
++     * (login is unaffected); standalone daemon used to exit here. */
++    g_warning ("lost %s (is GDM running?)", COMPAT_NAME);
++    bridge_emit ("name-lost", 0);
++}
++
++static void
++setup_bus_objects (void)
++{
++    GDBusNodeInfo *mnode = g_dbus_node_info_new_for_xml (MANAGER_XML, NULL);
++    const GDBusInterfaceInfo *minfo =
++        g_dbus_node_info_lookup_interface (mnode, MANAGER_IFACE);
++    manager_reg_id = g_dbus_connection_register_object (
++        system_conn, MANAGER_PATH, (GDBusInterfaceInfo *) minfo,
++        &manager_vtable, NULL, NULL, NULL);
++    if (manager_reg_id == 0)
++        g_warning ("failed to register Manager object");
++
++    GDBusNodeInfo *fnode = g_dbus_node_info_new_for_xml (FACTORY_XML, NULL);
++    const GDBusInterfaceInfo *finfo =
++        g_dbus_node_info_lookup_interface (fnode, FACTORY_IFACE);
++    factory_reg_id = g_dbus_connection_register_object (
++        system_conn, FACTORY_PATH, (GDBusInterfaceInfo *) finfo,
++        &factory_vtable, NULL, NULL, NULL);
++    if (factory_reg_id == 0)
++        g_warning ("failed to register LocalDisplayFactory object");
++
++    name_owner_id = g_bus_own_name_on_connection (
++        system_conn, COMPAT_NAME, G_BUS_NAME_OWNER_FLAGS_DO_NOT_QUEUE,
++        name_acquired_cb, name_lost_cb, NULL, NULL);
++}
++
++static gboolean
++bus_connect_retry_cb (gpointer data);
++
++static void
++bus_connected_cb (GObject *source, GAsyncResult *result, gpointer data)
++{
++    (void) source; (void) data;
++    GError *error = NULL;
++    GDBusConnection *conn = g_bus_get_finish (result, &error);
++    if (conn == NULL) {
++        g_warning ("cannot connect to system bus: %s (retrying in 2s)",
++                   error ? error->message : "?");
++        g_clear_error (&error);
++        {
++            GSource *src = g_timeout_source_new_seconds (2);
++            g_source_set_callback (src, (GSourceFunc) bus_connect_retry_cb, NULL, NULL);
++            attach_source (src);
++        }
++        return;
++    }
++    system_conn = conn;
++    setup_bus_objects ();
++}
++
++static gboolean
++bus_connect_retry_cb (gpointer data)
++{
++    (void) data;
++    g_bus_get (G_BUS_TYPE_SYSTEM, NULL, bus_connected_cb, NULL);
++    return G_SOURCE_REMOVE;
++}
++
++static void
++apply_config (const GnomeCompatConfig *config)
++{
++    opt.runtime_dir = NULL;
++    opt.pam_service_password = NULL;
++    opt.fail_limit = 0;
++    opt.fail_window_sec = 0;
++    opt.rate_window_sec = 0;
++    opt.conversation_timeout_sec = 0;
++    if (config != NULL) {
++        if (config->runtime_dir != NULL)
++            opt.runtime_dir = g_strdup (config->runtime_dir);
++        if (config->pam_service_password != NULL)
++            opt.pam_service_password = g_strdup (config->pam_service_password);
++        opt.fail_limit = config->fail_limit;
++        opt.fail_window_sec = config->fail_window_sec;
++        opt.rate_window_sec = config->rate_window_sec;
++        opt.conversation_timeout_sec = config->conversation_timeout_sec;
++    }
++    if (opt.runtime_dir == NULL) {
++        const char *env = g_getenv ("COMPAT_RUNTIME_DIR");
++        opt.runtime_dir = g_strdup (env ? env : "/run/sddm-gnome-reauth");
++    }
++    if (opt.pam_service_password == NULL) {
++        const char *env = g_getenv ("COMPAT_PAM_SERVICE_PASSWORD");
++        opt.pam_service_password = g_strdup (env ? env : "sddm-gnome-unlock-password");
++    }
++    if (opt.fail_limit == 0) {
++        const char *env = g_getenv ("COMPAT_FAIL_LIMIT");
++        opt.fail_limit = env ? atoi (env) : MAX_FAILED_ATTEMPTS;
++    }
++    if (opt.fail_window_sec == 0) {
++        const char *env = g_getenv ("COMPAT_FAIL_WINDOW_SEC");
++        opt.fail_window_sec = env ? atoi (env) : 120;
++    }
++    if (opt.rate_window_sec == 0) {
++        const char *env = g_getenv ("COMPAT_RATE_WINDOW_SEC");
++        opt.rate_window_sec = env ? atoi (env) : 60;
++    }
++    if (opt.conversation_timeout_sec == 0) {
++        const char *env = g_getenv ("COMPAT_CONVERSATION_TIMEOUT_SEC");
++        opt.conversation_timeout_sec = env ? atoi (env) : CONVERSATION_TIMEOUT_SEC;
++    }
++}
++
++static gpointer
++gnome_thread_main (gpointer data)
++{
++    (void) data;
++    prctl (PR_SET_NAME, "sddm-gnome-compat");
++
++    GError *error = NULL;
++    self_exe = g_file_read_link ("/proc/self/exe", &error);
++    if (self_exe == NULL) {
++        g_warning ("cannot resolve own executable: %s",
++                   error ? error->message : "?");
++        g_clear_error (&error);
++        return NULL;
++    }
++
++    /* Runtime dir for private sockets: traversable (0711) like GDM's. */
++    if (g_mkdir_with_parents (opt.runtime_dir, 0755) < 0) {
++        g_warning ("cannot create runtime dir %s: %s",
++                   opt.runtime_dir, g_strerror (errno));
++        return NULL;
++    }
++    g_chmod (opt.runtime_dir, 0711);
++
++    /* Remove socket files left by a previous (crashed) daemon
++     * instance. Only our own naming pattern is touched. */
++    {
++        GDir *dir = g_dir_open (opt.runtime_dir, 0, NULL);
++        if (dir != NULL) {
++            const char *name;
++            guint removed = 0;
++            while ((name = g_dir_read_name (dir)) != NULL) {
++                if (!g_str_has_prefix (name, "dbus-"))
++                    continue;
++                char *path = g_build_filename (opt.runtime_dir, name, NULL);
++                if (unlink (path) == 0)
++                    removed++;
++                g_free (path);
++            }
++            g_dir_close (dir);
++            if (removed > 0)
++                g_message ("cleaned %u stale private socket(s)", removed);
++        }
++    }
++
++    /* Keys are owned by Channel (freed in channel_close), so no key
++     * destroy function here. */
++    channels_by_session = g_hash_table_new_full (g_str_hash, g_str_equal,
++                                                 NULL, NULL);
++    rate_by_uid = g_hash_table_new_full (NULL, NULL, NULL,
++                                         array_free_wrapper);
++    fail_by_uid = g_hash_table_new_full (NULL, NULL, NULL,
++                                         array_free_wrapper);
++
++    glib_ctx = g_main_context_new ();
++    g_main_context_push_thread_default (glib_ctx);
++    GMainLoop *loop = g_main_loop_new (glib_ctx, FALSE);
++    g_atomic_pointer_set (&main_loop, loop);
++
++    g_bus_get (G_BUS_TYPE_SYSTEM, NULL, bus_connected_cb, NULL);
++
++    g_main_loop_run (loop);
++
++    /* Teardown on the GLib thread: close all channels (kills
++     * workers), release the bus name, drop objects/connection. */
++    if (channels_by_session != NULL) {
++        GList *chs = g_hash_table_get_values (channels_by_session);
++        for (GList *l = chs; l != NULL; l = l->next)
++            channel_close (l->data);
++        g_list_free (chs);
++        g_hash_table_destroy (channels_by_session);
++        channels_by_session = NULL;
++    }
++    if (name_owner_id != 0 && system_conn != NULL)
++        g_bus_unown_name (name_owner_id);
++    name_owner_id = 0;
++    if (system_conn != NULL) {
++        if (manager_reg_id != 0)
++            g_dbus_connection_unregister_object (system_conn, manager_reg_id);
++        if (factory_reg_id != 0)
++            g_dbus_connection_unregister_object (system_conn, factory_reg_id);
++        manager_reg_id = 0;
++        factory_reg_id = 0;
++        g_clear_object (&system_conn);
++    }
++    if (rate_by_uid != NULL) {
++        g_hash_table_destroy (rate_by_uid);
++        rate_by_uid = NULL;
++    }
++    if (fail_by_uid != NULL) {
++        g_hash_table_destroy (fail_by_uid);
++        fail_by_uid = NULL;
++    }
++    g_main_loop_unref (loop);
++    g_atomic_pointer_set (&main_loop, NULL);
++    g_main_context_pop_thread_default (glib_ctx);
++    g_main_context_unref (glib_ctx);
++    glib_ctx = NULL;
++    return NULL;
++}
++
++GnomeCompat *
++gnome_compat_start (const GnomeCompatConfig *config,
++                    GnomeCompatEventCb bridge_cb,
++                    void *bridge_data)
++{
++    static gboolean started = FALSE;
++    if (started)
++        return NULL;
++    started = TRUE;
++
++    memset (&compat_instance, 0, sizeof (compat_instance));
++    bridge_cb_fn = bridge_cb;
++    bridge_cb_data = bridge_data;
++    apply_config (config);
++
++    if (pthread_create (&compat_instance.thread, NULL,
++                        gnome_thread_main, NULL) != 0) {
++        g_warning ("failed to start GNOME compat thread");
++        return NULL;
++    }
++    compat_instance.thread_started = TRUE;
++    return &compat_instance;
++}
++
++void
++gnome_compat_stop (GnomeCompat *gc)
++{
++    if (gc == NULL || !gc->thread_started)
++        return;
++    gc->thread_started = FALSE;
++    GMainLoop *loop = g_atomic_pointer_get (&main_loop);
++    if (loop != NULL)
++        g_main_loop_quit (loop);
++    pthread_join (gc->thread, NULL);
++    g_free (opt.runtime_dir);
++    g_free (opt.pam_service_password);
++    g_free (self_exe);
++    opt.runtime_dir = NULL;
++    opt.pam_service_password = NULL;
++    self_exe = NULL;
++    bridge_cb_fn = NULL;
++    bridge_cb_data = NULL;
++}
+diff --git a/src/daemon/gnome/gnome-compat.h b/src/daemon/gnome/gnome-compat.h
+new file mode 100644
+index 0000000..1091fc7
+--- /dev/null
++++ b/src/daemon/gnome/gnome-compat.h
+@@ -0,0 +1,62 @@
++/*
++ * gnome-compat.h — embedded GNOME compatibility subsystem for SDDM.
++ *
++ * Stage 3 (Option 2 from spike/SPIKE.md): the proven channel code from
++ * the standalone sddm-gnome-compat daemon, relocated into the SDDM
++ * daemon process on a dedicated GLib thread. Copyright (C) 2026
++ * Sakib Shahariar. Licensed GPL-2.0-or-later (see fork/BASELINE.md
++ * provenance notes); originally developed in the sddm-gnome-compat
++ * repository from the libgdm protocol specification and independently
++ * verified behavior — no GDM source code copied.
++ *
++ * Thread ownership (hard rule): ALL GIO/GDBus objects and channel
++ * state are created, used and destroyed on the GLib thread spawned by
++ * gnome_compat_start(). The Qt main thread never touches them; it
++ * only calls start/stop and receives events through the bridge
++ * callback, which is invoked ON THE GLIB THREAD. Bridge callbacks
++ * must therefore be non-blocking and must not call back into this
++ * subsystem synchronously (use queued invocation to Qt objects).
++ */
++#pragma once
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++typedef struct {
++    const char *runtime_dir;          /* NULL: COMPAT_RUNTIME_DIR env or default */
++    const char *pam_service_password; /* NULL: COMPAT_PAM_SERVICE_PASSWORD env or default */
++    int fail_limit;                   /* 0: COMPAT_FAIL_LIMIT env or default */
++    int fail_window_sec;              /* 0: COMPAT_FAIL_WINDOW_SEC env or default */
++    int rate_window_sec;              /* 0: COMPAT_RATE_WINDOW_SEC env or default */
++    int conversation_timeout_sec;     /* 0: COMPAT_CONVERSATION_TIMEOUT_SEC env or default */
++} GnomeCompatConfig;
++
++/* Events: "name-acquired", "name-lost", "channel-opened",
++ * "channel-closed". peer_pid is the validated caller pid for channel
++ * events, 0 otherwise. Called on the GLib thread. */
++typedef void (*GnomeCompatEventCb)(void *data, const char *event, long peer_pid);
++
++typedef struct GnomeCompat GnomeCompat;
++
++/* Start the subsystem (spawns the GLib thread, connects to the system
++ * bus asynchronously, owns org.gnome.DisplayManager when acquired).
++ * Returns NULL only on programming error (already started); bus/name
++ * failures are logged and retried/handled inside the thread so the
++ * daemon's login path is never blocked. */
++GnomeCompat *gnome_compat_start(const GnomeCompatConfig *config,
++                                GnomeCompatEventCb bridge_cb,
++                                void *bridge_data);
++
++/* Stop: quit the GLib loop, close all channels (killing workers),
++ * join the thread. Idempotent; safe to call from the Qt main thread
++ * during daemon shutdown (aboutToQuit). */
++void gnome_compat_stop(GnomeCompat *gc);
++
++/* PAM worker entry point: sddm --gnome-worker <wire> <pam-service>
++ * <user> <tty|->, socketpair fd 3. See gnome-worker.c. */
++int gnome_worker_main(int argc, char **argv);
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/src/daemon/gnome/gnome-protocol.h b/src/daemon/gnome/gnome-protocol.h
+new file mode 100644
+index 0000000..c8a4379
+--- /dev/null
++++ b/src/daemon/gnome/gnome-protocol.h
+@@ -0,0 +1,185 @@
++#pragma once
++/*
++ * Shared helpers for SDDM's embedded GNOME subsystem: daemon <-> worker framing and
++ * process-identity helpers. The framing protocol is private to this
++ * binary (socketpair between daemon and its forked PAM workers).
++ */
++#include <glib.h>
++#include <glib-unix.h>
++#include <gio/gio.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <poll.h>
++#include <signal.h>
++#include <string.h>
++#include <sys/socket.h>
++#include <sys/syscall.h>
++#include <sys/types.h>
++#include <unistd.h>
++
++/* Worker -> daemon frame types */
++#define FRAME_READY        'R' /* payload empty */
++#define FRAME_PROMPT_OFF   'P' /* payload: prompt text */
++#define FRAME_PROMPT_ON    'p' /* payload: prompt text */
++#define FRAME_TEXT_INFO    'i' /* payload: info text */
++#define FRAME_ERROR_MSG    'e' /* payload: error text */
++#define FRAME_RESULT_OK    'K' /* payload empty */
++#define FRAME_RESULT_FAIL  'F' /* payload empty */
++#define FRAME_RESULT_UNAVAIL 'U' /* payload: message */
++#define FRAME_CLOSE        'X' /* payload empty (worker exiting) */
++
++/* Daemon -> worker frame types */
++#define FRAME_ANSWER       'A' /* payload: answer bytes (no NUL) */
++#define FRAME_ACK          'k' /* payload empty */
++#define FRAME_CANCEL       'C' /* payload empty */
++
++#define WORKER_FD 3
++#define FRAME_TIMEOUT_MS 180000
++
++static inline int
++write_all (int fd, const void *buf, gsize len)
++{
++    const char *p = buf;
++    while (len > 0) {
++        ssize_t n = write (fd, p, len);
++        if (n < 0) {
++            if (errno == EINTR)
++                continue;
++            return -1;
++        }
++        p += n;
++        len -= (gsize) n;
++    }
++    return 0;
++}
++
++static inline int
++read_all_poll (int fd, void *buf, gsize len, int timeout_ms)
++{
++    char *p = buf;
++    while (len > 0) {
++        struct pollfd pfd = { .fd = fd, .events = POLLIN };
++        int pr = poll (&pfd, 1, timeout_ms);
++        if (pr < 0) {
++            if (errno == EINTR)
++                continue;
++            return -1;
++        }
++        if (pr == 0)
++            return -2; /* timeout */
++        if (pfd.revents & (POLLHUP | POLLERR))
++            return -1;
++        ssize_t n = read (fd, p, len);
++        if (n < 0) {
++            if (errno == EINTR)
++                continue;
++            return -1;
++        }
++        if (n == 0)
++            return -1;
++        p += n;
++        len -= (gsize) n;
++    }
++    return 0;
++}
++
++/* Send one frame: [uint32 type][uint32 len][payload]. Native endian:
++ * the socketpair never leaves this machine/process family. */
++static inline int
++frame_write (int fd, char type, const char *payload, gsize len)
++{
++    guint32 hdr[2] = { (guint32) (unsigned char) type, (guint32) len };
++    if (write_all (fd, hdr, sizeof hdr) < 0)
++        return -1;
++    if (len > 0 && write_all (fd, payload, len) < 0)
++        return -1;
++    return 0;
++}
++
++/* Read one frame. On success returns 0 and sets *out_buf (malloc'd,
++ * always NUL-terminated for convenience; may contain no NULs in the
++ * payload itself for answers). Returns -1 on EOF/error, -2 timeout. */
++static inline int
++frame_read (int fd, char *type_out, char **out_buf, gsize *out_len,
++            int timeout_ms)
++{
++    guint32 hdr[2];
++    int rc = read_all_poll (fd, hdr, sizeof hdr, timeout_ms);
++    if (rc != 0)
++        return rc;
++    gsize len = hdr[1];
++    /* Sanity cap: PAM prompts/answers are small; 1 MiB is generous. */
++    if (len > 1024 * 1024)
++        return -1;
++    char *buf = g_malloc (len + 1);
++    rc = read_all_poll (fd, buf, len, timeout_ms);
++    if (rc != 0) {
++        g_free (buf);
++        return rc;
++    }
++    buf[len] = '\0';
++    *type_out = (char) (unsigned char) hdr[0];
++    *out_buf = buf;
++    *out_len = len;
++    return 0;
++}
++
++static inline void
++wipe_free (void *p, gsize len)
++{
++    if (p != NULL) {
++        explicit_bzero (p, len);
++        g_free (p);
++    }
++}
++
++/* pidfd helpers (Linux 5.3+). Returns fd or -1. */
++static inline int
++compat_pidfd_open (pid_t pid)
++{
++#ifndef SYS_pidfd_open
++#  define SYS_pidfd_open 434
++#endif
++    return (int) syscall (SYS_pidfd_open, pid, 0);
++}
++
++/* Returns TRUE if process referred to by pidfd has exited. */
++static inline gboolean
++compat_pidfd_exited (int pidfd)
++{
++    struct pollfd pfd = { .fd = pidfd, .events = POLLIN };
++    int pr;
++    do {
++        pr = poll (&pfd, 1, 0);
++    } while (pr < 0 && errno == EINTR);
++    return pr > 0 && (pfd.revents & POLLIN);
++}
++
++/* Start time (field 22 of /proc/<pid>/stat), 0 on error. Distinguishes
++ * pid reuse: same pid, different starttime => different process. */
++static inline guint64
++compat_proc_starttime (pid_t pid)
++{
++    char path[64];
++    snprintf (path, sizeof path, "/proc/%d/stat", (int) pid);
++    char *content = NULL;
++    if (!g_file_get_contents (path, &content, NULL, NULL))
++        return 0;
++    /* comm is in parens and may contain spaces: parse after last ')'. */
++    char *rp = strrchr (content, ')');
++    if (rp == NULL) {
++        g_free (content);
++        return 0;
++    }
++    /* Tokens after ')' start at field 3 (state). starttime is field 22,
++     * i.e. token index 22-3 = 19. */
++    char *save = NULL;
++    char *tok = strtok_r (rp + 1, " ", &save);
++    guint64 val = 0;
++    for (int idx = 0; tok != NULL && idx < 19; idx++)
++        tok = strtok_r (NULL, " ", &save);
++    if (tok != NULL)
++        val = g_ascii_strtoull (tok, NULL, 10);
++    g_free (content);
++    return val;
++}
+diff --git a/src/daemon/gnome/gnome-worker.c b/src/daemon/gnome/gnome-worker.c
+new file mode 100644
+index 0000000..e95bd3e
+--- /dev/null
++++ b/src/daemon/gnome/gnome-worker.c
+@@ -0,0 +1,246 @@
++/*
++ * PAM worker for sddm-gnome-compat.
++ *
++ * One short-lived child process per authentication conversation,
++ * fork+exec'd by the daemon with a socketpair on fd 3. It performs a
++ * single PAM reauthentication transaction (never a login session) and
++ * relays conversation prompts to the daemon over that socketpair.
++ *
++ *   sddm --gnome-worker <wire-service> <pam-service> <username> <tty|->
++ *
++ * Worker -> daemon frames are defined in compat.h. The worker never
++ * talks to GNOME Shell, logind, or the system bus directly, and never
++ * logs prompt answers.
++ */
++#define _GNU_SOURCE
++#include "gnome-protocol.h"
++
++#include <security/pam_appl.h>
++#include <stdlib.h>
++
++static int worker_fd = WORKER_FD;
++
++static int
++send_frame (char type, const char *payload)
++{
++    return frame_write (worker_fd, type, payload, payload ? strlen (payload) : 0);
++}
++
++/* Read one daemon frame with the standard timeout. */
++static int
++recv_frame (char *type, char **buf, gsize *len)
++{
++    return frame_read (worker_fd, type, buf, len, FRAME_TIMEOUT_MS);
++}
++
++/* PAM conversation function: relay each prompt to the daemon and wait
++ * for the answer. All local copies of answers are wiped after use. */
++static int
++worker_conv (int num_msg, const struct pam_message **msg,
++             struct pam_response **resp, void *appdata_ptr)
++{
++    (void) appdata_ptr;
++    if (num_msg <= 0 || num_msg > PAM_MAX_NUM_MSG)
++        return PAM_CONV_ERR;
++
++    struct pam_response *responses =
++        g_new0 (struct pam_response, num_msg);
++
++    for (int i = 0; i < num_msg; i++) {
++        const struct pam_message *m = msg[i];
++        responses[i].resp_retcode = 0;
++        responses[i].resp = NULL;
++
++        bool is_prompt = (m->msg_style == PAM_PROMPT_ECHO_OFF ||
++                          m->msg_style == PAM_PROMPT_ECHO_ON);
++        bool is_info = (m->msg_style == PAM_TEXT_INFO);
++        bool is_error = (m->msg_style == PAM_ERROR_MSG);
++
++        if (!is_prompt && !is_info && !is_error)
++            goto fail;
++
++        char ftype = is_prompt
++            ? (m->msg_style == PAM_PROMPT_ECHO_OFF ? FRAME_PROMPT_OFF
++                                                   : FRAME_PROMPT_ON)
++            : (is_info ? FRAME_TEXT_INFO : FRAME_ERROR_MSG);
++        const char *text = m->msg ? m->msg : "";
++
++        if (send_frame (ftype, text) < 0)
++            goto fail;
++
++        char rtype = 0;
++        char *rbuf = NULL;
++        gsize rlen = 0;
++        if (recv_frame (&rtype, &rbuf, &rlen) != 0) {
++            wipe_free (rbuf, rlen);
++            goto fail;
++        }
++
++        if (is_prompt) {
++            if (rtype != FRAME_ANSWER) {
++                wipe_free (rbuf, rlen);
++                goto fail;
++            }
++            /* Hand ownership to libpam (it frees responses). */
++            char *copy = g_malloc (rlen + 1);
++            memcpy (copy, rbuf, rlen);
++            copy[rlen] = '\0';
++            responses[i].resp = copy;
++            wipe_free (rbuf, rlen);
++        } else {
++            if (rtype != FRAME_ACK) {
++                wipe_free (rbuf, rlen);
++                goto fail;
++            }
++            wipe_free (rbuf, rlen);
++        }
++    }
++
++    *resp = responses;
++    return PAM_SUCCESS;
++
++fail:
++    for (int i = 0; i < num_msg; i++) {
++        if (responses[i].resp != NULL) {
++            explicit_bzero (responses[i].resp, strlen (responses[i].resp));
++            free (responses[i].resp);
++            responses[i].resp = NULL;
++        }
++    }
++    g_free (responses);
++    return PAM_CONV_ERR;
++}
++
++#ifdef COMPAT_TESTING
++/*
++ * Host-test mode: only compiled with TESTING=1, and refuses to run as
++ * root (the production daemon always runs as root, so this path can
++ * never be taken in production). Env COMPAT_TEST_PAM_MODE:
++ *   permit      - prompt once, accept any answer
++ *   deny        - prompt once, always fail
++ *   unavailable - report the PAM service unavailable immediately
++ * Real PAM behaviour is tested in the VM (see tests/). This exists so
++ * the D-Bus protocol can be tested on a developer host without
++ * touching /etc/pam.d (Fedora libpam ignores PAM_CONF_DIR).
++ */
++static int
++worker_main_test (const char *mode)
++{
++    if (geteuid () == 0) {
++        g_printerr ("compat-test: refusing test mode as root\n");
++        return 2;
++    }
++    if (g_strcmp0 (mode, "unavailable") == 0) {
++        send_frame (FRAME_RESULT_UNAVAIL, "test service unavailable");
++        return 1;
++    }
++    if (send_frame (FRAME_READY, NULL) < 0)
++        return 1;
++    if (send_frame (FRAME_PROMPT_OFF, "Password: ") < 0)
++        return 1;
++    char rtype = 0;
++    char *rbuf = NULL;
++    gsize rlen = 0;
++    if (recv_frame (&rtype, &rbuf, &rlen) != 0 || rtype != FRAME_ANSWER) {
++        wipe_free (rbuf, rlen);
++        return 1;
++    }
++    wipe_free (rbuf, rlen);
++    if (g_strcmp0 (mode, "permit") == 0) {
++        send_frame (FRAME_RESULT_OK, NULL);
++        return 0;
++    }
++    send_frame (FRAME_RESULT_FAIL, NULL);
++    return 1;
++}
++#endif
++
++int
++gnome_worker_main (int argc, char **argv)
++{
++    /* argv: --gnome-worker <wire-service> <pam-service> <username> <tty|-> */
++    signal (SIGPIPE, SIG_IGN);
++    g_debug ("gnome-worker pid=%d starting", (int) getpid ());
++    if (argc < 6) {
++        g_printerr ("worker: bad arguments\n");
++        return 2;
++    }
++    const char *wire_service = argv[2];
++    const char *pam_service = argv[3];
++    const char *username = argv[4];
++    const char *tty = argv[5];
++
++#ifdef COMPAT_TESTING
++    const char *test_mode = g_getenv ("COMPAT_TEST_PAM_MODE");
++    if (test_mode != NULL && geteuid () != 0)
++        return worker_main_test (test_mode);
++#endif
++
++    struct pam_conv conv = { .conv = worker_conv, .appdata_ptr = NULL };
++    pam_handle_t *pamh = NULL;
++
++    int rc = pam_start (pam_service, username, &conv, &pamh);
++    if (rc != PAM_SUCCESS) {
++        char ftype = (rc == PAM_MODULE_UNKNOWN || rc == PAM_SERVICE_ERR)
++            ? FRAME_RESULT_UNAVAIL : FRAME_RESULT_FAIL;
++        send_frame (ftype, "pam_start failed");
++        if (pamh != NULL)
++            pam_end (pamh, rc);
++        return 1;
++    }
++
++    if (tty != NULL && tty[0] != '\0' && g_strcmp0 (tty, "-") != 0)
++        pam_set_item (pamh, PAM_TTY, tty);
++
++    if (send_frame (FRAME_READY, NULL) < 0) {
++        pam_end (pamh, PAM_CONV_ERR);
++        return 1;
++    }
++
++    gboolean password_required =
++        (g_strcmp0 (wire_service, "gdm-password") == 0);
++    int auth_flags = password_required ? PAM_DISALLOW_NULL_AUTHTOK : 0;
++
++    rc = pam_authenticate (pamh, auth_flags);
++    if (rc != PAM_SUCCESS) {
++        char ftype = FRAME_RESULT_FAIL;
++#ifdef PAM_AUTHINFO_UNAVAIL
++        if (rc == PAM_AUTHINFO_UNAVAIL)
++            ftype = FRAME_RESULT_UNAVAIL;
++#endif
++#ifdef PAM_MODULE_UNKNOWN
++        if (rc == PAM_MODULE_UNKNOWN)
++            ftype = FRAME_RESULT_UNAVAIL;
++#endif
++        send_frame (ftype, "authentication failed");
++        pam_end (pamh, rc);
++        return 1;
++    }
++
++    /* Account check, with GDM's reauthentication semantics (verified
++     * against gdm-session-worker.c in RESEARCH.md §11/§22): a forced
++     * password change is attempted when required, then the result is
++     * overridden to success for reauthentication. */
++    rc = pam_acct_mgmt (pamh, auth_flags);
++    if (rc == PAM_NEW_AUTHTOK_REQD) {
++        int rc_ch = pam_chauthtok (pamh, PAM_CHANGE_EXPIRED_AUTHTOK);
++        (void) rc_ch; /* reauth override below, mirroring GDM */
++    }
++    /* Reauthentication override: the user already proved identity at
++     * login; acct/chauthtok outcomes must not lock them out here. */
++    rc = PAM_SUCCESS;
++
++    /* Refresh credentials (krb5 etc.) without establishing a session.
++     * Mirrors GDM's accredit step for reauth (PAM_REINITIALIZE_CRED),
++     * with the same success override on failure. */
++    int rc_cred = pam_setcred (pamh, PAM_REINITIALIZE_CRED);
++    (void) rc_cred;
++
++    if (send_frame (FRAME_RESULT_OK, NULL) < 0) {
++        pam_end (pamh, PAM_CONV_ERR);
++        return 1;
++    }
++
++    pam_end (pamh, PAM_SUCCESS);
++    return 0;
++}

@@ -94,6 +94,29 @@ the VM therefore replaces stock SDDM in one transaction; rollback is
   lock engages (`LockedHint=yes`), correct password unlocks
   (`LockedHint=no`), no SELinux AVCs. **[VERIFIED]**
 
+## Stage 3 record (embedded GLib/GDBus integration, G2 Option 2)
+
+- Fork patch: `patches/fork/1000-gnome-compat-channels.patch`
+  sha256 `c7e5dd6b730348f369e009b787710c5b64ad002c9c3fa60cca473c3376390821`
+  (2,889 lines; applies cleanly to pristine+Fedora tree — dry-run
+  verified). Spec: `Patch1000`, `Source18 sddm-gnome-unlock-password.pam`
+  (sha256 `1c13b211…`, identical to standalone packaging file),
+  `BuildRequires: pkgconfig(gio-unix-2.0)`, PAM file installed to
+  `%{_sysconfdir}/pam.d/` (covered by the existing `sddm*` %files glob).
+- Mock build with Patch1000 (`BUILD_MOCK=1 fork/build-srpm.sh`,
+  fedora-45-x86_64 chroot): **success** — main RPM 623K (+themes/
+  wayland/x11/debuginfo). Installed in VM (`rpm -Uvh --force
+  --nosignature`, same-NEVRA replacement of the Stage-1 RPM):
+  `/etc/pam.d/sddm-gnome-unlock-password` owned by the package,
+  daemon owns `org.gnome.DisplayManager`, lock/unlock cycle passes,
+  no AVCs. **[VERIFIED]**
+- VM functional matrix against direct-built integrated daemon:
+  lock/wrong/correct, expired-password flow, greeter login,
+  Esc-cancel, 15 s timeout, locked-account rejection+recovery,
+  daemon SIGKILL with live worker + restart recovery, SIGTERM
+  clean stop (~125 ms), no AVCs. Details: RESEARCH.md §29.
+- Standalone daemon: byte-identical, re-verified 73/73 on host.
+
 ## Provenance / licensing (G4)
 
 Stage 1 imports Fedora packaging artifacts verbatim (SRPM contents) with

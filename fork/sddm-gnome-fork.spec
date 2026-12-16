@@ -53,6 +53,9 @@ Patch104:       sddm-rpmostree-tmpfiles-hack.patch
 # Workaround lack of Qt 5 greeter build
 Patch105:       sddm-0.21.0-qt6greeter.patch
 
+## fork patches (Stage 3: embedded GNOME compat subsystem)
+Patch1000:      1000-gnome-compat-channels.patch
+
 # Shamelessly stolen from gdm
 Source10:       sddm.pam
 # Shamelessly stolen from gdm
@@ -73,6 +76,8 @@ Source16:  sddm-x11.conf
 # this is an ugly hack that should be removed if it becomes possible.
 # see https://lists.fedoraproject.org/archives/list/devel@lists.fedoraproject.org/thread/TFDMAU7KLMSQTKPJELHSM6PFVXIZ56GK/
 Source17:        sddm-systemd-sysusers.conf
+# Fork Stage 3: PAM service for the embedded GNOME reauthentication worker
+Source18:        sddm-gnome-unlock-password.pam
 
 
 # Service identity intentionally unchanged: unit/binary are still
@@ -87,6 +92,7 @@ BuildRequires:  extra-cmake-modules
 BuildRequires:  pam-devel
 BuildRequires:  pkgconfig(libsystemd)
 BuildRequires:  pkgconfig(systemd)
+BuildRequires:  pkgconfig(gio-unix-2.0)
 BuildRequires:  pkgconfig(xcb)
 BuildRequires:  pkgconfig(xcb-xkb)
 # sometimes python-docutils, sometimes python2-docutils, sometimes python3-docutils.
@@ -222,6 +228,7 @@ mkdir -p %{buildroot}%{_prefix}/lib/sddm/sddm.conf.d
 install -Dpm 644 %{SOURCE10} %{buildroot}%{_sysconfdir}/pam.d/sddm
 install -Dpm 644 %{SOURCE11} %{buildroot}%{_sysconfdir}/pam.d/sddm-autologin
 install -Dpm 644 %{SOURCE12} %{buildroot}%{_sysconfdir}/pam.d/sddm-greeter
+install -Dpm 644 %{SOURCE18} %{buildroot}%{_sysconfdir}/pam.d/sddm-gnome-unlock-password
 install -Dpm 644 %{SOURCE13} %{buildroot}%{_sysconfdir}/sddm.conf
 install -Dpm 644 %{SOURCE14} %{buildroot}%{_datadir}/sddm/scripts/README.scripts
 install -Dpm 644 %{SOURCE15} %{buildroot}%{_sysconfdir}/sysconfig/sddm

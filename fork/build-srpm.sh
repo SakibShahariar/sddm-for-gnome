@@ -20,6 +20,10 @@ echo "$TARBALL_SHA256  $HERE/sources/sddm-0.21.0.tar.gz" | sha256sum -c - || {
 mkdir -p "$TOP"/{SOURCES,SPECS,BUILD,RPMS,SRPMS} "$OUT"
 cp -v "$HERE"/sources/* "$TOP"/SOURCES/
 cp -v "$HERE"/patches/fedora/*.patch "$TOP"/SOURCES/
+# Fork patches (Stage 3+); glob may be empty on a pristine Stage-1 tree.
+for f in "$HERE"/patches/fork/*.patch; do
+    [ -e "$f" ] && cp -v "$f" "$TOP"/SOURCES/
+done
 cp -v "$SPEC" "$TOP"/SPECS/
 
 rpmbuild -bs "$TOP/SPECS/$(basename "$SPEC")" \
