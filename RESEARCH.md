@@ -2058,3 +2058,130 @@ tests above pass in the VM, but the service is **not yet approved for the
 daily host**. It is approved for a supervised bare-metal trial with the
 §27.6 rollback path rehearsed, contingent on (1) and a normal
 install→enable→lock/unlock→rollback cycle on that machine.
+
+---
+
+## Phase 4.1 — Rate-Limit Pruning and Worker Lifecycle Hardening (2026-12-16, addendum)
+
+Scope honoured: host untouched, no fingerprint/homed/suspend work,
+packaging files unchanged (no RPM re-validation needed — see below).
+
+### 28.1 Timestamp pruning bug (found by inspection) and fix
+
+`prune_failures()` and `rate_limit_ok()` both pruned with
+`g_array_remove_index_fast(arr, 0)` in a front-of-array loop.
+`remove_index_fast` swaps the **last (newest) element into slot 0**, so
+after the first expired entry was removed the loop saw a recent
+timestamp at the front, stopped, and left any other expired entries
+counted — indefinitely, until the newest entry itself aged out.
+Concretely with window W and failures at T, T+2, T+4, T+6.6: at T+8.6
+the T+2 entry was expired but still counted because T+4 (swapped to
+the front at T+6.6) blocked the loop. The failure limit therefore
+recovered late (bounded by the newest entry's expiry, not the oldest
+relevant ones) and the channel-creation limiter had the same defect
+delaying its recovery. **[VERIFIED by code inspection + mutation test]**
+
+Fix: shared `prune_timestamps()` iterates backwards with
+order-preserving `g_array_remove_index()`, removing every expired
+entry wherever it sits and preserving survivor order; both limiters
+use it. `rate_limit_ok()` additionally drops a per-UID entry when
+pruning empties it (recreated on the next admitted attempt), so both
+tables stay bounded by recent activity. `record_pam_failure()` still
+caps at 64 timestamps/UID; the channel limiter is bounded by
+`RATE_LIMIT_PER_MIN`. The channel window is now configurable
+(`--rate-window-sec` / `COMPAT_RATE_WINDOW_SEC`, default 60, behaviour
+unchanged) following the existing fail-limit/window option pattern —
+this is what makes deterministic recovery tests possible.
+
+**Regression tests [VERIFIED]:** new staggered failure-window test
+(limit 3, window 6 s, absolute-time schedule with ≥0.5 s margins):
+failures at T, T+2, T+4 block the next Begin; at T+6.6 only #1 has
+expired and Begin is allowed (#4 recorded); at T+8.6 #2 has expired
+too and Begin is allowed (#5) — the exact step the old code got wrong
+— and the next Begin is blocked again, proving #3+#4+#5 are still
+counted; at T+10.6 #3 expires, Begin allowed (#6), then blocked; at
+T+17 everything has expired and Begin is allowed. A mutation run
+(restoring the old `remove_index_fast` loop temporarily) failed
+exactly at the T+8.6 check (`Begin refused: too many failed
+authentication attempts`, 72/73), confirming the test catches the
+bug; the fix was then restored. Channel-limiter recovery test
+(window shortened to 3 s): 10 creations allowed, 11th refused
+("too many reauthentication channels"), creation allowed again after
+expiry (exercises empty-entry removal + recreation). Full suite
+(73 checks incl. daemon-start checks) passed **3 consecutive runs**
+on the fixed code. Channel-limiter *staggered* expiry is covered
+indirectly: both limiters share `prune_timestamps()`, and the
+failure-window test exercises staggered expiry through it.
+
+### 28.2 Worker parent-death race (`spawn_worker`)
+
+Child now: resets SIGTERM/SIGINT to `SIG_DFL` (the daemon's GLib
+unix-signal handlers would otherwise be inherited until exec),
+installs `PR_SET_PDEATHSIG`, then verifies `getppid()` still equals
+the **pre-fork captured daemon PID** and `_exit(1)`s otherwise; a
+failed `prctl` also exits. This closes the window where the daemon
+dies between `fork()` and `prctl()` — previously such a worker was
+orphaned to init with no death signal (it happened to self-terminate
+on socket EOF, but that was incidental). FD handling and PAM behaviour
+unchanged. **[VERIFIED code + VM §28.4]**
+
+A dedicated regression test for the fork→prctl race itself was **not**
+added: it cannot be triggered reliably from outside (the window is
+microseconds, and an orphaned test-mode worker exits promptly on
+socket EOF either way, so no externally observable difference is
+deterministic). The reliable proxy — kill-9 with a live worker — is
+covered by the host suite and re-verified in the VM (§28.4).
+
+### 28.3 Private socket permission failure fails closed
+
+Previously a failed `chown()` only logged a warning and the channel
+was returned anyway (socket still at GDBusServer's default mode).
+Now both `chown()` and `g_chmod()` results are checked: unless both
+succeed (and a `unix:path=` address exists), the daemon logs the
+failure, tears the channel down via `channel_close()` (server
+stopped, socket unlinked, pidfd closed) and returns
+`org.freedesktop.DBus.Error.Failed` ("could not secure
+reauthentication channel") — no address ever reaches the caller, and
+the server is not started before this point. **[VERIFIED]**
+
+Test: test-build-only fault injection `COMPAT_TEST_SOCKET_PERM_FAIL`
+(`chown`|`chmod`, compiled out of production — verified the string is
+absent from the production binary). Both failure modes: creation
+fails with the expected error, no `dbus-*` socket remains in the
+runtime dir, and a normal channel works immediately afterwards.
+
+### 28.4 VM regression (Fedora 45, new production binary)
+
+Manual install of the new binary into the Phase-3 VM (packaging files
+unchanged in 4.1, so no RPM rebuild was required by the conditional
+in the task; binary sha256 matched host build, `xdm_exec_t` label
+restored from the persisted fcontext rule): SDDM boot →
+`Version="3.6.0"` → lock (`LockedHint=yes`) → correct password →
+unlock (`LockedHint=no`), repeated cycles ✓. Kill-9 with a **live
+worker** (worker spawned by partially typing in the lock dialog,
+pid captured): `kill -9` on the daemon → worker terminated (journal
+`pam_unix(...:auth): conversation failed` from the dying worker, no
+compat processes remained afterwards), systemd restarted the
+service, and after an Esc dialog reset the correct password unlocked
+again; a further normal lock/unlock cycle passed; no SELinux AVCs.
+Note: immediately after SIGKILL the Shell dialog held the stale
+private connection and Enter alone did not re-open a channel — an
+Esc reset (new prompt) recovered it; this mirrors libgdm client
+behaviour on abrupt daemon death and is not a daemon defect
+(graceful restart recovery was already verified in Phase 3).
+
+### 28.5 Host validation summary (all actually run)
+
+- Warning-free production build (`make`, `-Wall -Wextra -Werror`)
+  and test build; fault-injection env string absent from production
+  binary, present in test build.
+- Full protocol/security suite: **73/73, three consecutive runs**
+  (includes kill-9 worker-cleanup, cross-UID, socket-mode, cancel/
+  disconnect leak checks from earlier phases).
+- Mutation check: old pruning algorithm fails exactly the new
+  staggered T+8.6 check (72/73) — see §28.1.
+- VM: lock/unlock cycles + live-worker kill-9 cleanup + restart
+  recovery + no AVCs (§28.4).
+- RPM: **not rebuilt** — no packaging files changed in Phase 4.1
+  (only `src/main.c`, `tests/test_protocol.py`, this document);
+  Phase 4 RPM install/upgrade/uninstall/rollback results stand.

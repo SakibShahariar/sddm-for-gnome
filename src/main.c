@@ -175,6 +175,7 @@ typedef struct {
     char *pam_service_password;
     gint fail_limit;
     gint fail_window_sec;
+    gint rate_window_sec;
     gint conversation_timeout_sec;
 } Options;
 
@@ -752,6 +753,7 @@ spawn_worker (Channel *ch, const char *wire_service,
         g_warning ("socketpair failed: %s", g_strerror (errno));
         return NULL;
     }
+    pid_t daemon_pid = getpid (); /* captured pre-fork for the child check */
     pid_t pid = fork ();
     if (pid < 0) {
         g_warning ("fork failed: %s", g_strerror (errno));
@@ -760,8 +762,19 @@ spawn_worker (Channel *ch, const char *wire_service,
         return NULL;
     }
     if (pid == 0) {
-        /* Child: PAM worker. */
-        prctl (PR_SET_PDEATHSIG, SIGTERM);
+        /* Child: PAM worker. Reset SIGTERM/SIGINT to default (the
+         * daemon's GLib unix-signal handlers are inherited across
+         * fork and would otherwise be the disposition until exec),
+         * then install PDEATHSIG and verify the parent is still the
+         * daemon: if the daemon died between fork() and prctl(),
+         * getppid() now names the reaper instead, and we must exit
+         * before doing anything (the classic PDEATHSIG race). */
+        signal (SIGTERM, SIG_DFL);
+        signal (SIGINT, SIG_DFL);
+        if (prctl (PR_SET_PDEATHSIG, SIGTERM) < 0)
+            _exit (1);
+        if (getppid () != daemon_pid)
+            _exit (1);
         if (sv[1] != WORKER_FD) {
             dup2 (sv[1], WORKER_FD);
         }
@@ -892,6 +905,24 @@ array_free_wrapper (gpointer p)
  * restarting the daemon requires root, i.e. already privileged). */
 static GHashTable *fail_by_uid; /* uid -> GArray<gint64> monotonic sec */
 
+/* Remove every timestamp at least window_sec old, preserving the
+ * relative order of the survivors and removing expired entries
+ * wherever they are in the array. Iterating backwards means each
+ * g_array_remove_index() only affects indices already examined.
+ * (The previous front-of-array loop used remove_index_fast(), which
+ * swaps the last — newest — element into slot 0; the loop then saw a
+ * recent timestamp at the front, stopped, and left other expired
+ * entries counted indefinitely once several had expired.) */
+static void
+prune_timestamps (GArray *arr, gint64 now, gint window_sec)
+{
+    for (gint i = (gint) arr->len - 1; i >= 0; i--) {
+        gint64 ts = g_array_index (arr, gint64, (guint) i);
+        if (now - ts >= window_sec)
+            g_array_remove_index (arr, (guint) i);
+    }
+}
+
 static gint
 prune_failures (uid_t uid)
 {
@@ -900,12 +931,7 @@ prune_failures (uid_t uid)
         return 0;
     gint64 now = g_get_monotonic_time () / 1000000;
     gint window = opt.fail_window_sec > 0 ? opt.fail_window_sec : 120;
-    while (arr->len > 0) {
-        gint64 first = g_array_index (arr, gint64, 0);
-        if (now - first < window)
-            break;
-        g_array_remove_index_fast (arr, 0);
-    }
+    prune_timestamps (arr, now, window);
     gint count = (gint) arr->len;
     if (count == 0)
         g_hash_table_remove (fail_by_uid, GUINT_TO_POINTER (uid));
@@ -954,20 +980,24 @@ static gboolean
 rate_limit_ok (uid_t uid)
 {
     gint64 now = g_get_monotonic_time () / 1000000;
+    gint window = opt.rate_window_sec > 0 ? opt.rate_window_sec : 60;
     GArray *arr = g_hash_table_lookup (rate_by_uid, GUINT_TO_POINTER (uid));
+    if (arr != NULL) {
+        prune_timestamps (arr, now, window);
+        if (arr->len == 0) {
+            /* Drop the emptied entry (recreated below if the attempt
+             * is admitted) so the table is bounded by UIDs with
+             * recent activity, not every UID ever seen. */
+            g_hash_table_remove (rate_by_uid, GUINT_TO_POINTER (uid));
+            arr = NULL;
+        }
+    }
+    if (arr != NULL && arr->len >= RATE_LIMIT_PER_MIN)
+        return FALSE;
     if (arr == NULL) {
         arr = g_array_new (FALSE, FALSE, sizeof (gint64));
         g_hash_table_insert (rate_by_uid, GUINT_TO_POINTER (uid), arr);
     }
-    /* Prune older than 60 s. */
-    while (arr->len > 0) {
-        gint64 first = g_array_index (arr, gint64, 0);
-        if (now - first < 60)
-            break;
-        g_array_remove_index_fast (arr, 0);
-    }
-    if (arr->len >= RATE_LIMIT_PER_MIN)
-        return FALSE;
     g_array_append_val (arr, now);
     return TRUE;
 }
@@ -1436,21 +1466,59 @@ manager_method_call (GDBusConnection *conn, const char *sender,
         return;
     }
     const char *client_address = g_dbus_server_get_client_address (ch->server);
-    if (client_address != NULL && g_str_has_prefix (client_address, "unix:path=")) {
+    {
         /* Narrowest fs permissions compatible with the legitimate
          * client (gnome-shell, running as the channel user): socket
          * owned by that uid, owner-only. GDM uses 0666 + observer
          * checks; chown+0600 adds a filesystem layer underneath the
-         * (unchanged) pid/uid/starttime observer checks. The chown
-         * happens before the address is returned to the caller, so
-         * there is no window where the socket is connectable by
-         * anyone but the owner (dir is 0711 with a random name). */
-        const char *sock_path = client_address + strlen ("unix:path=");
-        if (chown (sock_path, ch->uid, (gid_t) -1) == 0)
-            g_chmod (sock_path, 0600);
-        else
-            g_warning ("failed to chown private socket to uid %u",
-                       (guint) ch->uid);
+         * (unchanged) pid/uid/starttime observer checks.
+         * Fail closed: both operations are checked, and unless both
+         * succeed the channel is torn down (server stopped, socket
+         * unlinked) and no address is returned. The server is not
+         * started and the address is not handed out until this
+         * succeeds, so a failure leaves no usable socket behind. */
+        gboolean socket_secured = FALSE;
+        gint socket_errno = 0;
+        if (client_address != NULL &&
+            g_str_has_prefix (client_address, "unix:path=")) {
+            const char *sock_path = client_address + strlen ("unix:path=");
+            gint chown_rc;
+#ifdef COMPAT_TESTING
+            const char *perm_fail = g_getenv ("COMPAT_TEST_SOCKET_PERM_FAIL");
+            if (perm_fail != NULL && g_strcmp0 (perm_fail, "chown") == 0) {
+                errno = EACCES;
+                chown_rc = -1;
+            } else
+#endif
+            chown_rc = chown (sock_path, ch->uid, (gid_t) -1);
+            gint chmod_rc = -1;
+            if (chown_rc == 0) {
+#ifdef COMPAT_TESTING
+                if (perm_fail != NULL &&
+                    g_strcmp0 (perm_fail, "chmod") == 0) {
+                    errno = EACCES;
+                    chmod_rc = -1;
+                } else
+#endif
+                chmod_rc = g_chmod (sock_path, 0600);
+            }
+            if (chown_rc == 0 && chmod_rc == 0)
+                socket_secured = TRUE;
+            else
+                socket_errno = errno;
+        }
+        if (!socket_secured) {
+            g_warning ("refusing insecure private socket for uid %u: %s",
+                       (guint) ch->uid,
+                       socket_errno != 0 ? g_strerror (socket_errno)
+                                         : "no socket path");
+            channel_close (ch);
+            resolved_session_clear (&rs);
+            g_dbus_method_invocation_return_error (invocation,
+                G_DBUS_ERROR, G_DBUS_ERROR_FAILED,
+                "could not secure reauthentication channel");
+            return;
+        }
     }
     g_signal_connect (ch->server, "new-connection",
                       G_CALLBACK (server_new_connection_cb), ch);
@@ -1611,6 +1679,9 @@ main (int argc, char **argv)
           "Failed PAM attempts per UID before cooldown (default 5)", "N" },
         { "fail-window-sec", 0, 0, G_OPTION_ARG_INT, &opt.fail_window_sec,
           "Failure counting window in seconds (default 120)", "SEC" },
+        { "rate-window-sec", 0, 0, G_OPTION_ARG_INT, &opt.rate_window_sec,
+          "Channel-creation counting window in seconds (default 60)",
+          "SEC" },
         { "conversation-timeout-sec", 0, 0, G_OPTION_ARG_INT,
           &opt.conversation_timeout_sec,
           "Conversation deadline in seconds (default 150)", "SEC" },
@@ -1640,6 +1711,10 @@ main (int argc, char **argv)
     if (opt.fail_window_sec == 0) {
         const char *env = g_getenv ("COMPAT_FAIL_WINDOW_SEC");
         opt.fail_window_sec = env ? atoi (env) : 120;
+    }
+    if (opt.rate_window_sec == 0) {
+        const char *env = g_getenv ("COMPAT_RATE_WINDOW_SEC");
+        opt.rate_window_sec = env ? atoi (env) : 60;
     }
     if (opt.conversation_timeout_sec == 0) {
         const char *env = g_getenv ("COMPAT_CONVERSATION_TIMEOUT_SEC");

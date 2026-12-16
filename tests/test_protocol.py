@@ -486,6 +486,127 @@ def main():
               pc.wait_signal("SecretInfoQuery", since=since))
         pc.call(None, SESSION_PATH, VERIFIER, "Cancel", None, None)
 
+        # --- Staggered-timestamp pruning regression ---
+        # Failures are spaced through the window so they expire one at
+        # a time (window=6s, limit=3): F1@T, F2@T+2, F3@T+4 fill the
+        # limit; at T+6.6 only F1 has expired; at T+8.6 F2 has too;
+        # at T+10.6 F3 has too. The old remove_index_fast() pruning
+        # swapped the newest timestamp to the front and then stopped,
+        # so from T+8.6 on, expired entries stayed counted and Begin
+        # was wrongly refused. Absolute sleep targets keep the
+        # schedule (and >=0.5s margins from each expiry boundary)
+        # robust against per-call latency.
+        h.start_daemon("deny", {"COMPAT_FAIL_LIMIT": "3",
+                                "COMPAT_FAIL_WINDOW_SEC": "6"})
+
+        def open_client():
+            addr_ = c.manager(
+                "OpenReauthenticationChannel",
+                GLib.Variant("(s)", (USERNAME,)),
+                GLib.VariantType("(s)")).unpack()[0]
+            return Client(connect_private(addr_))
+
+        def fail_once(client, label):
+            since_ = len(client.signals)
+            try:
+                client.call(None, SESSION_PATH, VERIFIER,
+                            "BeginVerificationForUser",
+                            GLib.Variant("(ss)",
+                                         ("gdm-password", USERNAME)),
+                            None)
+            except GLib.Error as e:
+                check(label, False, f"Begin refused: {e}")
+                return time.monotonic()
+            ok_prompt = client.wait_signal("SecretInfoQuery", since=since_)
+            t_answer = time.monotonic()
+            client.call(None, SESSION_PATH, VERIFIER, "AnswerQuery",
+                        GLib.Variant("(ss)", ("gdm-password", "wrong")),
+                        None)
+            ok_fail = client.wait_signal("VerificationFailed", since=since_)
+            check(label, ok_prompt and ok_fail,
+                  f"prompt={ok_prompt} failed={ok_fail}")
+            return t_answer
+
+        def begin_blocked(client, label):
+            err_ = expect_error(lambda: client.call(
+                None, SESSION_PATH, VERIFIER, "BeginVerificationForUser",
+                GLib.Variant("(ss)", ("gdm-password", USERNAME)), None))
+            check(label, err_ is not None and
+                  "too many failed authentication attempts" in
+                  error_name(err_), f"err={err_}")
+
+        def sleep_until(t):
+            remaining = t - time.monotonic()
+            if remaining > 0:
+                time.sleep(remaining)
+
+        stag = open_client()
+        t0 = fail_once(stag, "staggered: failure #1 at T")
+        sleep_until(t0 + 2.0)
+        stag = open_client()
+        fail_once(stag, "staggered: failure #2 at T+2")
+        sleep_until(t0 + 4.0)
+        stag = open_client()
+        fail_once(stag, "staggered: failure #3 at T+4")
+        begin_blocked(stag,
+                      "staggered: 3 failures counted, Begin blocked at T+4")
+        sleep_until(t0 + 6.6)
+        stag = open_client()
+        fail_once(stag,
+                  "staggered: only #1 expired at T+6.6, Begin allowed (#4)")
+        sleep_until(t0 + 8.6)
+        stag = open_client()
+        fail_once(stag,
+                  "staggered: #2 expired at T+8.6, Begin allowed (#5)")
+        begin_blocked(stag,
+                      "staggered: recent #3+#4+#5 still counted, blocked")
+        sleep_until(t0 + 10.6)
+        stag = open_client()
+        fail_once(stag,
+                  "staggered: #3 expired at T+10.6, Begin allowed (#6)")
+        begin_blocked(stag, "staggered: Begin blocked after #6")
+        sleep_until(t0 + 17.0)
+        stag = open_client()
+        since_s = len(stag.signals)
+        stag.call(None, SESSION_PATH, VERIFIER, "BeginVerificationForUser",
+                  GLib.Variant("(ss)", ("gdm-password", USERNAME)), None)
+        check("staggered: all failures expired by T+17, Begin allowed",
+              stag.wait_signal("SecretInfoQuery", since=since_s))
+        stag.call(None, SESSION_PATH, VERIFIER, "Cancel", None, None)
+
+        # --- Channel-creation limiter recovery ---
+        # Same prune helper as failure limiting; window shortened to
+        # 3s via COMPAT_RATE_WINDOW_SEC so recovery is testable.
+        # All 10 timestamps expire together here; the staggered
+        # expiry ordering is covered by the failure-window test
+        # above (both limiters share prune_timestamps()).
+        h.start_daemon("permit", {"COMPAT_RATE_WINDOW_SEC": "3"})
+        opened = 0
+        rate_err = None
+        for _i in range(10):
+            try:
+                c.manager("OpenReauthenticationChannel",
+                          GLib.Variant("(s)", (USERNAME,)),
+                          GLib.VariantType("(s)"))
+                opened += 1
+            except GLib.Error as e:
+                rate_err = e
+                break
+        check("rate: first 10 channel creations allowed",
+              opened == 10, f"opened={opened} err={rate_err}")
+        err = expect_error(lambda: c.manager(
+            "OpenReauthenticationChannel",
+            GLib.Variant("(s)", (USERNAME,)), GLib.VariantType("(s)")))
+        check("rate: 11th channel creation blocked", err is not None and
+              "too many reauthentication channels" in error_name(err),
+              f"err={err}")
+        time.sleep(3.4)
+        err = expect_error(lambda: c.manager(
+            "OpenReauthenticationChannel",
+            GLib.Variant("(s)", (USERNAME,)), GLib.VariantType("(s)")))
+        check("rate: channel creation recovers after window expiry",
+              err is None, f"err={err}")
+
         # Unavailable daemon mode.
         h.start_daemon("unavailable")
         addr = c.manager("OpenReauthenticationChannel",
@@ -548,6 +669,35 @@ def main():
               isinstance(addr2, str) and addr2.startswith("unix:"))
         pconn2 = connect_private(addr2)
         pconn2.close_sync(None)
+
+        # --- Socket permission failure must fail closed ---
+        # Test-build-only fault injection (COMPAT_TESTING): simulate
+        # chown/chmod failure on the private socket. The daemon must
+        # refuse to return an address, unlink the socket, and stay
+        # alive/serviceable. (Production binary has no such env hook.)
+        for fail_kind in ("chown", "chmod"):
+            h.start_daemon("permit",
+                           {"COMPAT_TEST_SOCKET_PERM_FAIL": fail_kind})
+            err = expect_error(lambda: c.manager(
+                "OpenReauthenticationChannel",
+                GLib.Variant("(s)", (USERNAME,)),
+                GLib.VariantType("(s)")))
+            check(f"socket-perm({fail_kind}): creation fails closed",
+                  err is not None and
+                  "could not secure reauthentication channel" in
+                  error_name(err), f"err={err}")
+            leftovers = [n for n in os.listdir(f"{h.tmp}/reauth-permit")
+                         if n.startswith("dbus-")]
+            check(f"socket-perm({fail_kind}): no socket left behind",
+                  leftovers == [], f"left={leftovers}")
+        h.start_daemon("permit")
+        addr_ok = c.manager(
+            "OpenReauthenticationChannel",
+            GLib.Variant("(s)", (USERNAME,)),
+            GLib.VariantType("(s)")).unpack()[0]
+        check("socket-perm: normal channel works after fail-closed "
+              "rejections",
+              isinstance(addr_ok, str) and addr_ok.startswith("unix:"))
     finally:
         h.stop_all()
 
