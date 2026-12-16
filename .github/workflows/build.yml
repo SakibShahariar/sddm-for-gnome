@@ -15,7 +15,7 @@ jobs:
       - name: Install build dependencies
         run: |
           dnf install -y gcc glib2-devel pam-devel dbus-daemon \
-            python3-gobject shadow-utils
+            python3-gobject shadow-utils gdm
       - name: Warning-free production build
         run: make clean && make
       - name: Protocol probe (spec dump)
