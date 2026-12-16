@@ -2395,3 +2395,72 @@ exact worker/GDM semantics — setcred REINITIALIZE ignored-result),
 `PamHandle::acctMgmtReauth()`, utmp-failure gating; broker in
 `GnomeCompatBridge` owns Auth objects by token (Qt thread),
 GLib conversations/plugins unchanged above the bridge.
+
+### 30.2 Implementation and validation
+
+Implemented as fork Patch1001 (`1001-helper-reauth.patch`) on top of
+Patch1000; standalone daemon untouched (still 73/73 on host).
+
+- **Auth** gains `pamService`/`reauthentication` properties and
+  `stopAsync()` (terminate now, kill at 5 s — the synchronous
+  `stop()` would freeze the Qt main thread on a wedged helper);
+  `AuthRequest` gains a generation counter (the object is reused
+  across converse calls; the broker needs batch-boundary detection).
+- **sddm-helper** gains `--reauth`/`--pam-service` (defense in depth:
+  reauth + session path together is refused), `Backend::
+  setReauthentication`, and `PamBackend` reauth semantics exactly
+  mirroring the worker/GDM: `pam_authenticate(PAM_DISALLOW_NULL_AUTHTOK)`
+  → `pam_acct_mgmt` with forced-change attempt on
+  `PAM_NEW_AUTHTOK_REQD` and unconditional override (chauthtok
+  result ignored) → `pam_setcred(PAM_REINITIALIZE_CRED)` (result
+  ignored). `pam_open_session` is never reached (no session path);
+  both btmp failure writes are gated off in reauth mode;
+  `pam_end` runs from the `PamHandle` destructor as before.
+- **Broker** (`GnomeCompatBridge`): one `Auth` per conversation
+  token (Qt thread), batched AuthRequests decomposed into
+  UserVerifier's one-at-a-time prompts (answers collected, then
+  `done()`), info/problem relay, completion mapping
+  (success→OK; crash/other→FAIL; AUTH_ERROR+INTERNAL→UNAVAIL —
+  pam_start failure is UNAVAIL here vs FAIL in the worker, a
+  documented minor difference; broker-cancelled→CANCELLED).
+  `ConversationStarted` is emitted on first prompt/info.
+- **GLib side**: worker socketpair machinery replaced by
+  token-based broker conversations; cancel/deadline/report-error
+  detach synchronously (standalone-identical terminal signals),
+  late broker completions for detached tokens are dropped.
+  `--gnome-worker`, `gnome-worker.c` and `gnome-protocol.h` are
+  removed from the fork (standalone repo copies untouched).
+
+Bugs found by the integrated suite during bring-up (all fixed):
+broker killed the helper on the empty prompt list that follows a
+completed request batch; `QProcess::processEnvironment()` on Qt6
+does not inherit the parent env, so the test-mode selector never
+reached the helper (fixed with a COMPAT_TESTING-only passthrough
+in `Auth::start`); helper termination after cancel can linger up
+to the 5 s kill bound when the helper is blocked in a synchronous
+socket read (conversation already detached; suite polls with that
+bound in integrated mode only). A previous-stage `concurrent.py`
+stdlib-shadowing fork bomb in the *spike harness* (Stage 2) is
+documented in §28/§29 records and not repeated here.
+
+Validation: integrated suite **74/74 twice** in VM against the
+broker+test-helper (incl. bridge main-thread checks, staggered
+rate-limit expiry, socket-perm fail-closed, kill-9 cleanup);
+standalone suite **73/73** re-check on host. VM system matrix
+against the integrated daemon+helper: lock/wrong/correct ✓;
+expired-password flow ✓ (`account: expired` → prompts relayed →
+unlock, new password works for SSH); locked account rejected at
+auth stage then works after unlock ✓; Esc-cancel ✓; 15 s
+conversation timeout (deadline log, Shell re-begin, unlock) ✓;
+helper SIGKILL mid-conversation (clean failure, daemon alive,
+retry unlocks) ✓; daemon SIGKILL with live reauth helper (helper
+exits on socket EOF, systemd restarts daemon, logind session
+survives, unlock after Esc reset) ✓; SIGTERM stop ~125 ms with
+empty runtime dir, restart resumes session ✓; greeter login ✓.
+Session side-effect regression evidence: during a live reauth
+conversation exactly one seat0 session exists, helper cmdline is
+`sddm-helper --reauth --pam-service sddm-gnome-unlock-password`,
+no `USER_START`/`pam_open_session` for the unlock service in
+journal, and `/var/log/btmp` size+mtime unchanged across failed
+reauth attempts. Mock RPM (Patch1000+1001): **build success**;
+installed in VM, lock cycle passes, no AVCs.

@@ -126,3 +126,18 @@ library LGPL-2.1 headers — see ARCHITECTURE.md §8); the Fedora package
 license is `GPL-2.0-or-later`. Our own future patches must carry a
 provenance header (author/date/purpose/license) per UPSTREAM.md before
 any code moves.
+
+## Stage 4 record (PAM reauth via sddm-helper/Auth)
+
+- Fork patch: `patches/fork/1001-helper-reauth.patch` sha256
+  `31c834e7b8471f199b126d6de16a7d27ac01059e56c2685bdafcd98eaf957513`;
+  applies cleanly on the Stage-3 tree (dry-run verified). Spec adds
+  `Patch1001` (no new sources/packages; PAM service already from
+  Stage 3).
+- Mock build with Patch1000+1001: **success** (main RPM 630K).
+  Installed in VM (`rpm -Uvh --force --nosignature`): helper cmdline
+  `/usr/libexec/sddm-helper --reauth --pam-service
+  sddm-gnome-unlock-password`, lock/unlock passes, no AVCs.
+  **[VERIFIED]**
+- VM matrix + integrated suite results: RESEARCH.md §30.2.
+  Standalone daemon still byte-identical fallback (73/73 host).
