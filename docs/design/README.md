@@ -21,7 +21,7 @@ A calm, wallpaper-led login experience with a restrained translucent authenticat
 Matugen supplies semantic color roles; it does not choose geometry or layout. The theme should consume generated roles such as:
 
 - `surface`, `surface_container`, `surface_container_high`
-- `on_surface`, `on_surface_variant)
+- `on_surface`, `on_surface_variant`
 - `primary`, `on_primary`
 - `outline`, `outline_variant`
 - `error`, `on_error`
