@@ -173,6 +173,9 @@ static const char *FACTORY_XML =
 typedef struct {
     char *runtime_dir;
     char *pam_service_password;
+    gint fail_limit;
+    gint fail_window_sec;
+    gint conversation_timeout_sec;
 } Options;
 
 static Options opt;
@@ -198,6 +201,7 @@ struct Conversation {
     gboolean pending_answer;
     gboolean started;   /* ConversationStarted emitted */
     gboolean done;      /* result handled / being cleaned up */
+    gboolean cleaned;   /* conversation_cleanup() already ran */
 };
 
 struct Channel {
@@ -227,6 +231,8 @@ static void channel_close (Channel *ch);
 static void conversation_cleanup (Conversation *conv);
 static void emit_verifier_signal (Channel *ch, const char *signal_name,
                                   GVariant *params);
+static void record_pam_failure (uid_t uid);
+static void clear_pam_failures (uid_t uid);
 
 static GQuark service_unavailable_quark (void)
 {
@@ -490,15 +496,33 @@ resolve_sender_session (pid_t pid, uid_t uid, ResolvedSession *out)
 }
 
 static void
+logind_unlock_cb (GObject *source_object, GAsyncResult *res, gpointer data)
+{
+    char *session_id = data;
+    GDBusConnection *conn = G_DBUS_CONNECTION (source_object);
+    GError *error = NULL;
+    GVariant *reply = g_dbus_connection_call_finish (conn, res, &error);
+    if (reply == NULL) {
+        g_warning ("logind UnlockSession(%s) failed: %s", session_id,
+                   error ? error->message : "unknown");
+        g_clear_error (&error);
+    } else {
+        g_variant_unref (reply);
+    }
+    g_free (session_id);
+}
+
+/* Async on purpose: a sync call here would pump a nested main loop
+ * inside the worker I/O callback and let other handlers run (and
+ * potentially free the channel) re-entrantly mid-callback. */
+static void
 logind_unlock_session (const char *session_id)
 {
-    GVariant *reply = system_call (
-        LOGIN1_NAME, LOGIN1_PATH, LOGIN1_MANAGER_IFACE, "UnlockSession",
-        g_variant_new ("(s)", session_id), NULL);
-    if (reply == NULL)
-        g_warning ("logind UnlockSession(%s) failed", session_id);
-    else
-        g_variant_unref (reply);
+    g_dbus_connection_call (system_conn, LOGIN1_NAME, LOGIN1_PATH,
+                            LOGIN1_MANAGER_IFACE, "UnlockSession",
+                            g_variant_new ("(s)", session_id), NULL,
+                            G_DBUS_CALL_FLAGS_NONE, 5000, NULL,
+                            logind_unlock_cb, g_strdup (session_id));
 }
 
 /* ------------------------------------------------------------------ */
@@ -524,18 +548,17 @@ conv_deadline_cb (gpointer user_data)
         emit_verifier_signal (ch, "ConversationStopped",
                               g_variant_new ("(s)", conv->service));
     }
-    conv_kill_worker (conv);
-    /* Cleanup happens via IO EOF / child watch; force-close socket now
-     * so the IO callback runs promptly. */
-    if (conv->sock_fd >= 0)
-        close (conv->sock_fd);
-    conv->sock_fd = -1;
+    conv->done = TRUE;
+    conversation_cleanup (conv);
     return G_SOURCE_REMOVE;
 }
 
 static void
 conversation_cleanup (Conversation *conv)
 {
+    if (conv->cleaned)
+        return;
+    conv->cleaned = TRUE;
     if (conv->io_source != 0) {
         g_source_remove (conv->io_source);
         conv->io_source = 0;
@@ -594,8 +617,8 @@ conv_child_watch (GPid pid, gint status, gpointer data)
             emit_verifier_signal (conv->channel, "ConversationStopped",
                                   g_variant_new ("(s)", conv->service));
         }
-        conversation_cleanup (conv);
     }
+    conversation_cleanup (conv);
 }
 
 static gboolean
@@ -605,7 +628,10 @@ conv_io_cb (int fd, GIOCondition condition, gpointer data)
     Channel *ch = conv->channel;
     (void) fd;
 
-    if (condition & (G_IO_HUP | G_IO_ERR)) {
+    /* Data arriving together with HUP (worker wrote a result frame
+     * and exited immediately) must be read first: only treat HUP as
+     * EOF when no IN is pending, and re-check HUP after draining. */
+    if ((condition & (G_IO_HUP | G_IO_ERR)) && !(condition & G_IO_IN)) {
         goto eof;
     }
     if (condition & G_IO_IN) {
@@ -658,6 +684,7 @@ conv_io_cb (int fd, GIOCondition condition, gpointer data)
                     emit_verifier_signal (ch, "VerificationComplete",
                                           g_variant_new ("(s)", conv->service));
                 /* Load-bearing: Shell deactivates on logind Unlock. */
+                clear_pam_failures (ch->uid);
                 logind_unlock_session (ch->session_id);
                 wipe_free (payload, len32 + 1);
                 conversation_cleanup (conv);
@@ -672,6 +699,7 @@ conv_io_cb (int fd, GIOCondition condition, gpointer data)
                                           g_variant_new ("(s)", conv->service));
                 }
                 ch->failed_attempts++;
+                record_pam_failure (ch->uid);
                 gboolean close_channel = ch->failed_attempts >= MAX_FAILED_ATTEMPTS;
                 wipe_free (payload, len32 + 1);
                 conversation_cleanup (conv);
@@ -694,6 +722,10 @@ conv_io_cb (int fd, GIOCondition condition, gpointer data)
             if (conv->done)
                 return G_SOURCE_REMOVE;
         }
+        /* Drained available data; a HUP alongside it means the worker
+         * is gone with no complete frame pending — treat as EOF. */
+        if (condition & (G_IO_HUP | G_IO_ERR))
+            goto eof;
     }
     return G_SOURCE_CONTINUE;
 
@@ -706,8 +738,8 @@ eof:
             emit_verifier_signal (ch, "ConversationStopped",
                                   g_variant_new ("(s)", conv->service));
         }
-        conversation_cleanup (conv);
     }
+    conversation_cleanup (conv);
     return G_SOURCE_REMOVE;
 }
 
@@ -753,8 +785,10 @@ spawn_worker (Channel *ch, const char *wire_service,
     g_hash_table_insert (ch->conversations, conv->service, conv);
     conv->io_source = g_unix_fd_add (conv->sock_fd, G_IO_IN, conv_io_cb, conv);
     conv->child_watch = g_child_watch_add (pid, conv_child_watch, conv);
-    conv->deadline_source = g_timeout_add_seconds (CONVERSATION_TIMEOUT_SEC,
-                                                   conv_deadline_cb, conv);
+    conv->deadline_source = g_timeout_add_seconds (
+        opt.conversation_timeout_sec > 0 ? opt.conversation_timeout_sec
+                                         : CONVERSATION_TIMEOUT_SEC,
+        conv_deadline_cb, conv);
     return conv;
 }
 
@@ -850,6 +884,72 @@ array_free_wrapper (gpointer p)
     g_array_free ((GArray *) p, TRUE);
 }
 
+/* Per-UID PAM failure window, persists across channels so opening a
+ * fresh reauthentication channel cannot reset the attempt budget.
+ * Bounded: at most fail_limit useful entries per uid are kept (older
+ * entries are pruned on every access; an emptied entry is removed).
+ * In-memory only: a daemon restart clears it (documented residual —
+ * restarting the daemon requires root, i.e. already privileged). */
+static GHashTable *fail_by_uid; /* uid -> GArray<gint64> monotonic sec */
+
+static gint
+prune_failures (uid_t uid)
+{
+    GArray *arr = g_hash_table_lookup (fail_by_uid, GUINT_TO_POINTER (uid));
+    if (arr == NULL)
+        return 0;
+    gint64 now = g_get_monotonic_time () / 1000000;
+    gint window = opt.fail_window_sec > 0 ? opt.fail_window_sec : 120;
+    while (arr->len > 0) {
+        gint64 first = g_array_index (arr, gint64, 0);
+        if (now - first < window)
+            break;
+        g_array_remove_index_fast (arr, 0);
+    }
+    gint count = (gint) arr->len;
+    if (count == 0)
+        g_hash_table_remove (fail_by_uid, GUINT_TO_POINTER (uid));
+    return count;
+}
+
+static gboolean
+fail_limit_reached (uid_t uid)
+{
+    gint limit = opt.fail_limit > 0 ? opt.fail_limit : MAX_FAILED_ATTEMPTS;
+    gint count = prune_failures (uid);
+    g_debug ("fail check uid=%u count=%d limit=%d window=%d",
+             (guint) uid, count, limit, opt.fail_window_sec);
+    return count >= limit;
+}
+
+static void
+record_pam_failure (uid_t uid)
+{
+    gint64 now = g_get_monotonic_time () / 1000000;
+    GArray *arr = g_hash_table_lookup (fail_by_uid, GUINT_TO_POINTER (uid));
+    if (arr == NULL) {
+        arr = g_array_new (FALSE, FALSE, sizeof (gint64));
+        g_hash_table_insert (fail_by_uid, GUINT_TO_POINTER (uid), arr);
+    }
+    /* Prune first so the array stays bounded by the window length. */
+    (void) prune_failures (uid);
+    arr = g_hash_table_lookup (fail_by_uid, GUINT_TO_POINTER (uid));
+    if (arr == NULL) {
+        arr = g_array_new (FALSE, FALSE, sizeof (gint64));
+        g_hash_table_insert (fail_by_uid, GUINT_TO_POINTER (uid), arr);
+    }
+    if (arr->len < 64)
+        g_array_append_val (arr, now);
+    g_debug ("pam failure recorded uid=%u count=%u",
+             (guint) uid, arr->len);
+}
+
+static void
+clear_pam_failures (uid_t uid)
+{
+    g_hash_table_remove (fail_by_uid, GUINT_TO_POINTER (uid));
+}
+
 static gboolean
 rate_limit_ok (uid_t uid)
 {
@@ -932,11 +1032,16 @@ verifier_method_call (GDBusConnection *conn, const char *sender,
         GList *convs = g_hash_table_get_values (ch->conversations);
         for (GList *l = convs; l != NULL; l = l->next) {
             Conversation *conv = l->data;
-            conv_kill_worker (conv);
-            frame_write (conv->sock_fd, FRAME_CANCEL, NULL, 0);
+            /* Mark done first: the worker's subsequent exit/EOF must
+             * not emit a spurious VerificationFailed (GDM emits only
+             * ConversationStopped on cancel). Cleanup below kills and
+             * reaps the worker synchronously and removes the
+             * conversation from the hash immediately. */
             if (ch->client_conn != NULL)
                 emit_verifier_signal (ch, "ConversationStopped",
                                       g_variant_new ("(s)", conv->service));
+            conv->done = TRUE;
+            conversation_cleanup (conv);
         }
         g_list_free (convs);
         g_dbus_method_invocation_return_value (invocation, NULL);
@@ -1001,6 +1106,15 @@ verifier_method_call (GDBusConnection *conn, const char *sender,
             g_dbus_method_invocation_return_error (invocation,
                 service_unavailable_quark (), 0,
                 "mechanism not available in compat MVP");
+            return;
+        }
+        if (fail_limit_reached (ch->uid)) {
+            /* No PAM attempt is made (and none recorded), so the
+             * window drains in bounded time and legitimate recovery
+             * is always possible after the cooldown. */
+            g_dbus_method_invocation_return_error (invocation,
+                G_DBUS_ERROR, G_DBUS_ERROR_FAILED,
+                "too many failed authentication attempts");
             return;
         }
         if (find_conversation (ch, service) != NULL ||
@@ -1322,8 +1436,22 @@ manager_method_call (GDBusConnection *conn, const char *sender,
         return;
     }
     const char *client_address = g_dbus_server_get_client_address (ch->server);
-    if (client_address != NULL && g_str_has_prefix (client_address, "unix:path="))
-        g_chmod (client_address + strlen ("unix:path="), 0666);
+    if (client_address != NULL && g_str_has_prefix (client_address, "unix:path=")) {
+        /* Narrowest fs permissions compatible with the legitimate
+         * client (gnome-shell, running as the channel user): socket
+         * owned by that uid, owner-only. GDM uses 0666 + observer
+         * checks; chown+0600 adds a filesystem layer underneath the
+         * (unchanged) pid/uid/starttime observer checks. The chown
+         * happens before the address is returned to the caller, so
+         * there is no window where the socket is connectable by
+         * anyone but the owner (dir is 0711 with a random name). */
+        const char *sock_path = client_address + strlen ("unix:path=");
+        if (chown (sock_path, ch->uid, (gid_t) -1) == 0)
+            g_chmod (sock_path, 0600);
+        else
+            g_warning ("failed to chown private socket to uid %u",
+                       (guint) ch->uid);
+    }
     g_signal_connect (ch->server, "new-connection",
                       G_CALLBACK (server_new_connection_cb), ch);
     g_dbus_server_start (ch->server);
@@ -1479,6 +1607,13 @@ main (int argc, char **argv)
           "SERVICE" },
         { "runtime-dir", 0, 0, G_OPTION_ARG_STRING, &opt.runtime_dir,
           "Private D-Bus socket directory", "DIR" },
+        { "fail-limit", 0, 0, G_OPTION_ARG_INT, &opt.fail_limit,
+          "Failed PAM attempts per UID before cooldown (default 5)", "N" },
+        { "fail-window-sec", 0, 0, G_OPTION_ARG_INT, &opt.fail_window_sec,
+          "Failure counting window in seconds (default 120)", "SEC" },
+        { "conversation-timeout-sec", 0, 0, G_OPTION_ARG_INT,
+          &opt.conversation_timeout_sec,
+          "Conversation deadline in seconds (default 150)", "SEC" },
         { NULL }
     };
     GError *error = NULL;
@@ -1498,6 +1633,18 @@ main (int argc, char **argv)
         const char *env = g_getenv ("COMPAT_PAM_SERVICE_PASSWORD");
         opt.pam_service_password = g_strdup (env ? env : "sddm-gnome-unlock-password");
     }
+    if (opt.fail_limit == 0) {
+        const char *env = g_getenv ("COMPAT_FAIL_LIMIT");
+        opt.fail_limit = env ? atoi (env) : MAX_FAILED_ATTEMPTS;
+    }
+    if (opt.fail_window_sec == 0) {
+        const char *env = g_getenv ("COMPAT_FAIL_WINDOW_SEC");
+        opt.fail_window_sec = env ? atoi (env) : 120;
+    }
+    if (opt.conversation_timeout_sec == 0) {
+        const char *env = g_getenv ("COMPAT_CONVERSATION_TIMEOUT_SEC");
+        opt.conversation_timeout_sec = env ? atoi (env) : CONVERSATION_TIMEOUT_SEC;
+    }
 
     self_exe = g_file_read_link ("/proc/self/exe", &error);
     if (self_exe == NULL) {
@@ -1514,6 +1661,27 @@ main (int argc, char **argv)
     }
     g_chmod (opt.runtime_dir, 0711);
 
+    /* Remove socket files left by a previous (possibly crashed)
+     * daemon instance. Only our own naming pattern is touched. */
+    {
+        GDir *dir = g_dir_open (opt.runtime_dir, 0, NULL);
+        if (dir != NULL) {
+            const char *name;
+            guint removed = 0;
+            while ((name = g_dir_read_name (dir)) != NULL) {
+                if (!g_str_has_prefix (name, "dbus-"))
+                    continue;
+                char *path = g_build_filename (opt.runtime_dir, name, NULL);
+                if (unlink (path) == 0)
+                    removed++;
+                g_free (path);
+            }
+            g_dir_close (dir);
+            if (removed > 0)
+                g_message ("cleaned %u stale private socket(s)", removed);
+        }
+    }
+
     system_conn = g_bus_get_sync (G_BUS_TYPE_SYSTEM, NULL, &error);
     if (system_conn == NULL) {
         g_printerr ("cannot connect to system bus: %s\n",
@@ -1526,6 +1694,8 @@ main (int argc, char **argv)
     channels_by_session = g_hash_table_new_full (g_str_hash, g_str_equal,
                                                  NULL, NULL);
     rate_by_uid = g_hash_table_new_full (NULL, NULL, NULL,
+                                         array_free_wrapper);
+    fail_by_uid = g_hash_table_new_full (NULL, NULL, NULL,
                                          array_free_wrapper);
 
     GDBusNodeInfo *mnode = g_dbus_node_info_new_for_xml (MANAGER_XML, NULL);
@@ -1567,5 +1737,6 @@ main (int argc, char **argv)
     g_list_free (chs);
     g_hash_table_destroy (channels_by_session);
     g_hash_table_destroy (rate_by_uid);
+    g_hash_table_destroy (fail_by_uid);
     return 0;
 }

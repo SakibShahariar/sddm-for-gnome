@@ -149,11 +149,14 @@ class Harness:
         except GLib.Error:
             return False
 
-    def start_daemon(self, mode):
+    def start_daemon(self, mode, extra_env=None):
         if self.daemon is not None:
             self.stop_daemon()
         runtime = f"{self.tmp}/reauth-{mode}"
-        env = dict(self.env, COMPAT_TEST_PAM_MODE=mode)
+        env = dict(self.env, COMPAT_TEST_PAM_MODE=mode,
+                   G_MESSAGES_DEBUG="all")
+        if extra_env:
+            env.update(extra_env)
         proc = subprocess.Popen(
             [BIN, "--runtime-dir", runtime],
             env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -169,10 +172,15 @@ class Harness:
         if self.daemon is not None:
             self.daemon.terminate()
             try:
-                self.daemon.wait(timeout=5)
+                out, _ = self.daemon.communicate(timeout=5)
             except subprocess.TimeoutExpired:
                 self.daemon.kill()
-                self.daemon.wait(timeout=5)
+                out, _ = self.daemon.communicate(timeout=5)
+            if out:
+                tail = out.strip().splitlines()[-60:]
+                print(f"--- daemon({self.daemon_mode}) log tail ---")
+                for line in tail:
+                    print("  " + line)
             self.daemon = None
 
     def log_text(self):
@@ -264,6 +272,12 @@ def main():
         check("OpenReauth returns private address",
               isinstance(addr, str) and addr.startswith("unix:"),
               f"addr={addr[:60]}...")
+        # Socket must be owner-only (0600) and owned by the channel user.
+        sock_path = addr[len("unix:path="):].split(",")[0]
+        st = os.stat(sock_path)
+        check("private socket mode 0600 owned by caller uid",
+              (st.st_mode & 0o777) == 0o600 and st.st_uid == os.getuid(),
+              f"mode={oct(st.st_mode & 0o777)} uid={st.st_uid}")
         pconn = connect_private(addr)
         pc = Client(pconn)
         check("private connection accepted from owner pid", pconn is not None)
@@ -290,6 +304,15 @@ def main():
         check("same-uid different-pid private connection rejected",
               "RACE_REJECTED" in race.stdout,
               f"out={race.stdout.strip()[:160]}")
+
+        # Cross-UID race: root bypasses fs perms (0600) but the daemon's
+        # peer-credential observer must still reject uid 0.
+        race_root = subprocess.run(
+            ["doas", sys.executable, "-c", race_code, addr, USERNAME],
+            capture_output=True, text=True, timeout=20)
+        check("different-uid (root) private connection rejected",
+              "RACE_REJECTED" in race_root.stdout,
+              f"out={(race_root.stdout + race_root.stderr).strip()[:160]}")
 
         # Extension negotiation accepted.
         pc.call(None, SESSION_PATH, VERIFIER, "EnableExtensions",
@@ -391,7 +414,10 @@ def main():
         check("SDDM SwitchToGreeter invoked", ok)
 
         # OpenSession already covered; deny daemon: wrong password path.
-        h.start_daemon("deny")
+        # Short failure window so the cross-channel rate-limit recovery
+        # path can be exercised without waiting 120 s.
+        h.start_daemon("deny", {"COMPAT_FAIL_LIMIT": "3",
+                                "COMPAT_FAIL_WINDOW_SEC": "10"})
         h.clear_log()
         addr = c.manager("OpenReauthenticationChannel",
                          GLib.Variant("(s)", (USERNAME,)),
@@ -422,6 +448,40 @@ def main():
         pc.call(None, SESSION_PATH, VERIFIER, "Cancel", None,
                  None)
 
+        # Cross-channel failure accounting: failures so far = 1 (plus
+        # the cancelled retry, which must not count). Two more failures
+        # on the same channel reach the limit of 3; the *next* Begin —
+        # even on a brand-new channel — must be refused without PAM.
+        for attempt in (2, 3):
+            since = len(pc.signals)
+            pc.call(None, SESSION_PATH, VERIFIER, "BeginVerificationForUser",
+                    GLib.Variant("(ss)", ("gdm-password", USERNAME)),
+                    None)
+            check(f"deny: failure #{attempt} prompt received",
+                  pc.wait_signal("SecretInfoQuery", since=since))
+            pc.call(None, SESSION_PATH, VERIFIER, "AnswerQuery",
+                    GLib.Variant("(ss)", ("gdm-password", "wrong")),
+                    None)
+            check(f"deny: failure #{attempt} rejected",
+                  pc.wait_signal("VerificationFailed", since=since))
+
+        err = expect_error(lambda: pc.call(
+            None, SESSION_PATH, VERIFIER, "BeginVerificationForUser",
+            GLib.Variant("(ss)", ("gdm-password", USERNAME)),
+            None))
+        check("deny: cross-channel fail limit blocks next Begin",
+              err is not None and
+              "too many failed authentication attempts" in error_name(err),
+              f"err={err}")
+        time.sleep(10.5)
+        since = len(pc.signals)
+        pc.call(None, SESSION_PATH, VERIFIER, "BeginVerificationForUser",
+                GLib.Variant("(ss)", ("gdm-password", USERNAME)),
+                None)
+        check("deny: Begin works again after window (recovery)",
+              pc.wait_signal("SecretInfoQuery", since=since))
+        pc.call(None, SESSION_PATH, VERIFIER, "Cancel", None, None)
+
         # Unavailable daemon mode.
         h.start_daemon("unavailable")
         addr = c.manager("OpenReauthenticationChannel",
@@ -434,6 +494,56 @@ def main():
                 None)
         check("unavailable: ServiceUnavailable signal",
               pc.wait_signal("ServiceUnavailable"))
+
+        # --- Kill -9 mid-conversation: worker must die with daemon
+        # (PDEATHSIG), stale socket must be cleaned at next startup.
+        h.start_daemon("permit")
+        addr = c.manager("OpenReauthenticationChannel",
+                         GLib.Variant("(s)", (USERNAME,)),
+                         GLib.VariantType("(s)")).unpack()[0]
+        stale_path = addr[len("unix:path="):].split(",")[0]
+        pconn = connect_private(addr)
+        pc = Client(pconn)
+        pc.call(None, SESSION_PATH, VERIFIER, "BeginVerificationForUser",
+                GLib.Variant("(ss)", ("gdm-password", USERNAME)), None)
+        check("kill9 setup: prompt received",
+              pc.wait_signal("SecretInfoQuery"))
+        daemon_pid = h.daemon.pid
+        h.daemon.kill()  # SIGKILL
+        h.daemon.wait(timeout=5)
+        h.daemon = None
+        time.sleep(1.0)
+
+        def worker_pids():
+            out = []
+            for name in os.listdir("/proc"):
+                if not name.isdigit():
+                    continue
+                try:
+                    with open(f"/proc/{name}/cmdline", "rb") as fh:
+                        cmd = fh.read()
+                    if b"--worker" in cmd and b"sddm-gnome-compat" in cmd:
+                        out.append(int(name))
+                except OSError:
+                    continue
+            return out
+
+        check("kill9: no worker processes survive daemon SIGKILL",
+              worker_pids() == [], f"workers={worker_pids()}")
+        check("kill9: stale socket file remains after SIGKILL",
+              os.path.exists(stale_path), stale_path)
+
+        h.start_daemon("permit")
+        time.sleep(0.5)
+        check("kill9: stale socket cleaned at daemon restart",
+              not os.path.exists(stale_path), stale_path)
+        addr2 = c.manager("OpenReauthenticationChannel",
+                          GLib.Variant("(s)", (USERNAME,)),
+                          GLib.VariantType("(s)")).unpack()[0]
+        check("kill9: new channel works after restart",
+              isinstance(addr2, str) and addr2.startswith("unix:"))
+        pconn2 = connect_private(addr2)
+        pconn2.close_sync(None)
     finally:
         h.stop_all()
 
