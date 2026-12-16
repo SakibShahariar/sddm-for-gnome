@@ -1,0 +1,9 @@
+# build artifacts
+/build/
+/builddir/
+/_build/
+*.o
+*.so
+# local test artifacts
+*.qcow2
+*.log
