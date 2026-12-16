@@ -54,8 +54,8 @@ install -Dm0644 RESEARCH.md README.md \
 %{_libexecdir}/sddm-gnome-compat
 %{_unitdir}/sddm-gnome-compat.service
 %{_datadir}/dbus-1/system.d/org.gnome.DisplayManager.conf
-%{_pamdir}/sddm-gnome-unlock-password
-%{_pamdir}/sddm-gnome-unlock-fingerprint
+/usr/lib/pam.d/sddm-gnome-unlock-password
+/usr/lib/pam.d/sddm-gnome-unlock-fingerprint
 %dir %{_docdir}/sddm-for-gnome
 
 %changelog
