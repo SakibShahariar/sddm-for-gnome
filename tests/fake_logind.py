@@ -20,8 +20,11 @@ from gi.repository import Gio, GLib  # noqa: E402
 UID = int(os.environ.get("FAKE_UID", str(os.getuid())))
 USERNAME = os.environ.get("FAKE_USERNAME", "testuser")
 SESSION_ID = os.environ.get("FAKE_SESSION_ID", "2")
-SESSION_PATH = f"/org/freedesktop/login1/session/{SESSION_ID}"
-USER_PATH = f"/org/freedesktop/login1/user/{UID}"
+# Real logind escapes object-path components (session id "2" -> "_32",
+# uid 1000 -> "_1000"); mirror that so daemon parsing is exercised
+# against realistic shapes.
+SESSION_PATH = f"/org/freedesktop/login1/session/_{ord(SESSION_ID[0]):02X}{SESSION_ID[1:]}"
+USER_PATH = f"/org/freedesktop/login1/user/_{UID}"
 SEAT_PATH = "/org/freedesktop/login1/seat/seat0"
 LOG = os.environ.get("FAKE_LOGIND_LOG", "/dev/null")
 
@@ -45,10 +48,11 @@ MANAGER_XML = """
 SESSION_XML = """
 <node>
   <interface name="org.freedesktop.login1.Session">
-    <property name="User" type="o" access="read"/>
+    <property name="Id" type="s" access="read"/>
+    <property name="User" type="(uo)" access="read"/>
     <property name="Class" type="s" access="read"/>
     <property name="Type" type="s" access="read"/>
-    <property name="Seat" type="o" access="read"/>
+    <property name="Seat" type="(so)" access="read"/>
     <property name="State" type="s" access="read"/>
     <property name="TTY" type="s" access="read"/>
     <property name="LockedHint" type="b" access="read"/>
@@ -103,10 +107,11 @@ def manager_method(conn, sender, path, iface, method, params, inv, data=None):
 
 def session_get_prop(conn, sender, path, iface, prop, data=None):
     values = {
-        "User": GLib.Variant("o", USER_PATH),
+        "Id": GLib.Variant("s", SESSION_ID),
+        "User": GLib.Variant("(uo)", (UID, USER_PATH)),
         "Class": GLib.Variant("s", "user"),
         "Type": GLib.Variant("s", "wayland"),
-        "Seat": GLib.Variant("o", SEAT_PATH),
+        "Seat": GLib.Variant("(so)", ("seat0", SEAT_PATH)),
         "State": GLib.Variant("s", "online"),
         "TTY": GLib.Variant("s", "tty2"),
         "LockedHint": GLib.Variant("b", False),

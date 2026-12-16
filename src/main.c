@@ -360,8 +360,8 @@ check_session_props (const char *path, uid_t expect_uid,
     g_variant_unref (reply);
 
     const char *klass = NULL, *type = NULL, *state = NULL, *tty = NULL;
-    const char *seat_path = NULL, *user_path = NULL;
-    guint32 user_uid_prop = G_MAXUINT32;
+    const char *seat_name = NULL, *session_id_str = NULL;
+    guint32 session_uid = G_MAXUINT32;
     GVariantIter iter;
     const char *key;
     GVariant *val;
@@ -375,40 +375,38 @@ check_session_props (const char *path, uid_t expect_uid,
             g_variant_get (val, "&s", &state);
         else if (g_strcmp0 (key, "TTY") == 0)
             g_variant_get (val, "&s", &tty);
-        else if (g_strcmp0 (key, "Seat") == 0)
-            g_variant_get (val, "&o", &seat_path);
-        else if (g_strcmp0 (key, "User") == 0)
-            g_variant_get (val, "&o", &user_path);
-        else if (g_strcmp0 (key, "Uid") == 0 && g_variant_is_of_type (val, G_VARIANT_TYPE ("u")))
-            g_variant_get (val, "u", &user_uid_prop);
+        else if (g_strcmp0 (key, "Id") == 0)
+            g_variant_get (val, "&s", &session_id_str);
+        else if (g_strcmp0 (key, "Seat") == 0 &&
+                 g_variant_is_of_type (val, G_VARIANT_TYPE ("(so)"))) {
+            /* logind Seat property is (seat_id, object_path). */
+            const char *seat_path = NULL;
+            g_variant_get (val, "(&s&o)", &seat_name, &seat_path);
+            (void) seat_path;
+        }
+        else if (g_strcmp0 (key, "User") == 0 &&
+                 g_variant_is_of_type (val, G_VARIANT_TYPE ("(uo)"))) {
+            /* logind User property is (uid, object_path). */
+            const char *user_path = NULL;
+            g_variant_get (val, "(u&o)", &session_uid, &user_path);
+            (void) user_path;
+        }
     }
 
     gboolean ok = FALSE;
-    uid_t session_uid = user_uid_prop;
-    if (session_uid == G_MAXUINT32 && user_path != NULL) {
-        const char *slash = strrchr (user_path, '/');
-        if (slash != NULL)
-            session_uid = (uid_t) g_ascii_strtoull (slash + 1, NULL, 10);
-    }
-
     if (klass != NULL && g_strcmp0 (klass, "user") == 0 &&
         type != NULL && (g_strcmp0 (type, "wayland") == 0 ||
                          g_strcmp0 (type, "x11") == 0) &&
         state != NULL && (g_strcmp0 (state, "online") == 0 ||
                           g_strcmp0 (state, "active") == 0) &&
-        seat_path != NULL && seat_path[0] != '\0' &&
-        session_uid == expect_uid) {
-        const char *slash = strrchr (seat_path, '/');
+        seat_name != NULL && seat_name[0] != '\0' &&
+        session_id_str != NULL &&
+        session_uid == (guint32) expect_uid) {
         out->session_path = g_strdup (path);
-        out->session_id = g_strdup (slash ? slash + 1 : seat_path);
-        /* session_id above is really the seat suffix placeholder;
-         * overwritten below with the true session id. */
-        g_free (out->session_id);
-        const char *sid_slash = strrchr (path, '/');
-        out->session_id = g_strdup (sid_slash ? sid_slash + 1 : path);
-        out->seat_name = g_strdup (slash ? slash + 1 : seat_path);
+        out->session_id = g_strdup (session_id_str);
+        out->seat_name = g_strdup (seat_name);
         out->tty = g_strdup (tty ? tty : "");
-        out->uid = session_uid;
+        out->uid = (uid_t) session_uid;
         ok = TRUE;
     }
     g_variant_unref (props);
@@ -452,13 +450,14 @@ resolve_session_for_uid (uid_t uid, ResolvedSession *out)
     int candidates = 0;
     char *best_path = NULL;
     while ((entry = g_variant_iter_next_value (&iter)) != NULL) {
-        const char *sid, *uname, *seat_id, *klass, *tty_name, *spath;
-        guint32 euid, leader;
+        const char *sid = NULL, *uname = NULL, *seat_id = NULL;
+        const char *klass = NULL, *tty_name = NULL, *spath = NULL;
+        guint32 euid = 0, leader = 0;
         gboolean has_seat = TRUE;
-        guint64 idle_t;
+        guint64 idle_t = 0;
         /* (s u s s u s s b t o) per login1 ListSessionsEx documentation;
          * type/state are validated by the follow-up property fetch. */
-        g_variant_get (entry, "(&sus&sus&s&sbt&o)", &sid, &euid, &uname,
+        g_variant_get (entry, "(&su&s&su&s&sbt&o)", &sid, &euid, &uname,
                        &seat_id, &leader, &klass, &tty_name, &has_seat,
                        &idle_t, &spath);
         (void) sid; (void) uname; (void) has_seat; (void) leader; (void) idle_t;

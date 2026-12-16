@@ -1,6 +1,9 @@
 # sddm-for-gnome
 
-> **Status: research phase.** No implementation yet.
+> **Status: password-only MVP implemented and VM-validated**
+> (GNOME lock/unlock under SDDM via PAM verified in a disposable
+> Fedora 45 VM; see `RESEARCH.md` Phase 3 results, §26). Not yet
+> deployed to any daily machine.
 
 Make GNOME's native screen locking work when SDDM is the display manager,
 without giving up SDDM's customizable QML greeter.

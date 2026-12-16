@@ -1775,3 +1775,118 @@ any host deployment: §15 tests 1–4, 6, 8, 12 plus the §15 negative
 tests (cross-uid denial, same-uid race, cross-username binding,
 bogus-service denial) and a clean SELinux AVC log for the unlock flow.
 No implementation was started in this phase.
+
+---
+
+## Phase 3 — Implementation Results (2026-12-16, addendum)
+
+Scope honoured: work on `main` only (issue #1), no DM/PAM/SELinux changes
+on the host, all runtime experiments in a disposable Fedora 45 VM
+(cloud image + explicit GNOME package list, QEMU/KVM, SSH + QMP control,
+screenshots via QMP screendump). Tags below: **[VERIFIED]** = observed in
+test output/journal/screenshot this phase, **[UNVERIFIED]** = not yet
+demonstrated.
+
+### 26.1 What was built
+
+- `src/main.c` — daemon: owns `org.gnome.DisplayManager`
+  (`DO_NOT_QUEUE`, exits if GDM owns it), `Manager` (`Version="3.6.0"`,
+  `Register*` no-op-success, `OpenSession` → `AccessDenied`,
+  `OpenReauthenticationChannel` with §21 validation: kernel pid/uid via
+  `GetConnectionCredentials`, immediate `pidfd_open` + `/proc` starttime,
+  username-uid binding, logind session resolution, per-uid rate limit,
+  one channel per logind session), private `GDBusServer` per channel
+  (`0711` dir, `0666` socket, explicit GUID — GLib asserts on NULL GUID),
+  `UserVerifier` (+ChoiceList/CustomJSON objects registered at accept),
+  service allowlist (`gdm-password` only; fingerprint/smartcard →
+  `...SessionWorker.Error.ServiceUnavailable` method error), forked PAM
+  workers, `VerificationComplete` → logind `UnlockSession(captured_id)`,
+  `LocalDisplayFactory` → SDDM `Seat.SwitchToGreeter`.
+- `src/worker.c` — PAM worker (below), plus a compile-time
+  `COMPAT_TESTING` non-root test mode (refuses euid 0; absent from
+  production binaries — verified by `strings`).
+- `src/compat.h` — socketpair framing, pidfd/starttime helpers.
+- `Makefile` (`make`, `make test-build`, `make install`),
+  `packaging/` (unit with `Before=display-manager.service`, D-Bus policy,
+  two PAM files, RPM spec), `tests/{protocol_probe.py,fake_logind.py,test_protocol.py}`.
+
+### 26.2 Deviations from §17 found necessary during implementation
+
+1. **logind property shapes (real logind ≠ man-page skim):**
+   `Session.User` is `(uo)` and `Session.Seat` is `(so)`, and session id
+   comes from the `Id` property — object paths are escaped differently
+   for sessions (`_31`) vs users (`_1000`). Daemon now parses `(uo)`/`(so)`/
+   `Id` properties directly, never path suffixes. **[VERIFIED VM]**
+2. **`GetSessionByPID` almost always fails for gnome-shell** (pid lives in
+   `user@1000.service`, not a session scope — the exact case GDM main
+   hardened against). The `ListSessionsEx` fallback (exactly-one graphical
+   user session for the uid) is therefore the *primary* path in practice.
+   **[VERIFIED VM: fallback exercised on every real unlock]**
+3. **Boot race:** SDDM autologin can start the shell before a
+   `graphical.target`-wanted compat service acquires the name, leaving
+   that shell's shield permanently null (`canLock()` is probed once).
+   Fixed by `Before=display-manager.service` in the unit. **[VERIFIED VM]**
+4. PAM worker sequence as §22, including `pam_setcred(PAM_REINITIALIZE_CRED)`
+   with reauth success override — resolved from GDM 51.2 worker sources
+   (establish-credentials handler), not skipped. `pam_open_session` never
+   called. **[VERIFIED source + VM journal `pam_unix(sddm-gnome-unlock-password:auth)`]**
+
+### 26.3 Test results
+
+**Host protocol suite** (`make test-build && python3 tests/test_protocol.py`,
+private bus + fake logind): **35/35 PASS** — Version/Register, wrong-user
+denials, same-uid different-pid private-bus rejection, service allowlist,
+happy-path complete+`UnlockSession` recorded, cancel/disconnect cleanup
+(no leaked workers), `CreateTransientDisplay`→`SwitchToGreeter`, deny and
+unavailable modes. **[VERIFIED]**
+
+**VM integration** (Fedora 45 cloud image, GNOME 51.2, SDDM + compat,
+autologin sessions, QMP keystrokes/screenshots, SSH journals):
+
+| Test | Result |
+|---|---|
+| GDM baseline lock → wrong pw rejected → correct unlocks | **PASS** [VERIFIED screenshots + `LockedHint` toggle] |
+| SDDM baseline (no compat): "Screen Lock disabled" notification, `Super+L` no-op (`gsd-media-keys: Couldn't lock screen: ServiceUnknown`), `lock-warning-shown` present | **PASS (bug reproduced)** [VERIFIED] |
+| SDDM+compat: no lock-disabled notification, `lock-warning-shown` absent, clean `Registering session/display` | **PASS** [VERIFIED] |
+| Lock engages (`LockedHint=yes`, blanked shield) | **PASS** [VERIFIED] |
+| Wrong password rejected by real PAM (`pam_unix(sddm-gnome-unlock-password:auth): authentication failure`), still locked | **PASS** [VERIFIED journal + screenshot] |
+| Correct password unlocks (desktop restored, `LockedHint=no`) | **PASS** [VERIFIED screenshot] |
+| Second lock/unlock cycle after reboot (binary/sha persisted) | **PASS** [VERIFIED] |
+| Service restart **while locked**, then correct password unlocks | **PASS** [VERIFIED] |
+| Idle auto-lock (60 s idle-delay, lock-delay 0 → `IdleHint`+`LockedHint` yes) | **PASS** [VERIFIED] |
+| Suspend/resume (`rtcwake -m mem -s 20`) | **INCONCLUSIVE** — guest kernel hung in suspend-devices (`serial.log`: freezing completed, then stuck at console suspend; QEMU reports guest *not* suspended; RTC wake never fired). VM/virtio-gpu environment limitation, unrelated to compat (hang precedes any compat involvement; systemd-sleep's `user.slice` freeze is DM-independent). Recovered via QMP reset. Bare-metal retest required. **[VERIFIED observation, cause LIKELY virtio-gpu/kernel]** |
+| Physical `Super+L` via QMP send-key | Worked in GDM baseline and first compat lock; flaky thereafter (keypress sometimes not grabbed — VM input timing). The identical D-Bus `org.gnome.ScreenSaver.Lock` path gsd uses was verified directly. **[VERIFIED]** |
+| SELinux AVCs during unlock flows (enforcing, Workstation/unconfined user) | none observed (`ausearch -m avc`: no matches) **[VERIFIED]**; confined-user spins **[UNVERIFIED]** |
+| Worker leaks after cancel/disconnect/restart | none (`ps --ppid <daemon>` empty) **[VERIFIED]** |
+
+Bugs found by testing and fixed before final verification: GLib 2.90 API
+signatures (error-domain registration, `get_property` return,
+`close_sync`/`emit_signal` arity, `register_object`/`server_new_sync`
+args); `g_variant` credentials dict type `(a{sv})`; `ListSessionsEx`
+format string; logind `(uo)`/`(so)`/`Id` property parsing (above);
+explicit GUID for `GDBusServer`; `g_signal_connect_object` misuse crash;
+session-id hash double-free; boot-ordering race. **[VERIFIED — each
+reproduced then re-tested]**
+
+### 26.4 Definition-of-done assessment
+
+**Met** for the password-only MVP in the VM: GNOME Shell 51.2 under an
+SDDM-launched Fedora 45 session activates its native lock screen and
+unlocks through the compatibility service with real PAM authentication;
+incorrect passwords are rejected. **Not yet demonstrated:** suspend/resume
+(inconclusive above), fingerprint/smartcard (by design), confined-user
+SELinux, homed users, multi-user switching end-to-end (protocol-tested
+only), and any bare-metal behaviour. **The service is not installed on
+the host** and must not be deployed daily until the suspend/resume
+bare-metal test and a clean-shutdown host trial pass.
+
+### 26.5 Remaining work before daily-machine deployment
+
+1. Bare-metal (or virtio-vga QEMU) suspend/resume + lid-close test.
+2. `rpmbuild` validation of `packaging/sddm-gnome-compat.spec` in mock/VM
+   (spec written, not yet build-tested) and SELinux file-context packaging
+   if AVCs appear on confined spins.
+3. Fingerprint mechanism (wire `gdm-fingerprint` → compat PAM service
+   already packaged) and multi-user switch end-to-end VM test.
+4. Host trial with tty rescue documented (`SDDM-LOCK-TEST.txt` pattern),
+   then consider upstream engagement (Option A convergence).

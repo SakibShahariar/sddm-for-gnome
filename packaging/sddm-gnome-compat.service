@@ -2,6 +2,11 @@
 Description=SDDM/GNOME Compatibility Service (org.gnome.DisplayManager)
 Documentation=file:///usr/share/doc/sddm-for-gnome/RESEARCH.md
 After=dbus.service systemd-logind.service
+# Must own org.gnome.DisplayManager before the display manager starts
+# any session: GNOME Shell probes canLock() once at startup and never
+# retries, so losing this race leaves the shell without a lock screen
+# for the whole session (verified in VM testing).
+Before=display-manager.service
 Conflicts=gdm.service
 
 [Service]
