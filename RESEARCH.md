@@ -2464,3 +2464,89 @@ no `USER_START`/`pam_open_session` for the unlock service in
 journal, and `/var/log/btmp` size+mtime unchanged across failed
 reauth attempts. Mock RPM (Patch1000+1001): **build success**;
 installed in VM, lock cycle passes, no AVCs.
+
+---
+
+## Stage 5 — GNOME Switch-User / Transient-Display Integration
+
+### 31.1 Audit findings (inspected before implementation)
+
+**GNOME/libgdm side (verified in gdm + gnome-shell clones):**
+`gdm_goto_login_session` (common/gdm-common.c) first scans logind
+for an existing LoginWindow (greeter-class) session on the caller's
+seat and activates it via `ActivateSessionOnSeat`; only when none
+exists *and the seat is seat0* does it call
+`LocalDisplayFactory.CreateTransientDisplay`, discarding the
+returned object path except for a debug log. GDM's factory always
+creates the display on seat0 (`seat-id: seat0` in
+`gdm_local_display_factory_create_display`) and returns a real
+Display object. Minimum surface GNOME actually requires:
+exactly-one greeter session per seat gets created/activated,
+identified through logind; the factory path value itself is
+cosmetic to Shell. Switch-back is not a factory call: the greeter
+user list returns the user to their existing session (GDM
+reactivates it after reauth).
+
+**SDDM side (verified in fork tree):**
+`SeatManager::switchToGreeter` unconditionally calls
+`Seat::createDisplay` — a *new* greeter Display (new VT via
+`fetchAvailableVt`/`setUpNewVt`) every call, with **no dedup**.
+The current compat factory therefore spawns duplicate greeters
+on repeated/concurrent requests. `Display` lifecycle already
+contains the hard parts Stage 5 needs: per-display VT allocation
+(`VirtualTerminal::setUpNewVt` VT_OPENQRY, `jumpToVt` with
+VT_AUTO), greeter→session transition on the same Display object
+(session gets a fresh VT when the greeter is running), teardown in
+`Seat::displayStopped` (remove display; jump to last display's VT
+or the reused session's VT; create a fresh greeter when none
+remain), display-server failure fallback (remove + X11-user
+retry), and — critically — **session reuse**: with
+`Users.ReuseSession` (default true) `startAuth` detects an
+existing online logind session owned by service `sddm` for the
+user, authenticates check-only, then `UnlockSession` +
+`ActivateSession` reactivates it instead of starting a new one.
+Switch-back therefore already works through the greeter *today*;
+what is missing is (a) dedup at the factory layer, (b) direct
+in-process SeatManager use instead of the cross-process
+`Seat.SwitchToGreeter` D-Bus call, (c) honest per-seat targeting
+with no silent seat0 fallback (SeatManager already tracks seats
+from logind CanGraphical), and (d) real Display objects.
+
+**Current compat factory gaps:** returns synthetic
+`/org/gnome/DisplayManager/Displays/0` always; creates duplicate
+greeter displays on repeat calls; `DestroyUserDisplay` is a no-op
+success; `CreateUserDisplay` ignores the user (autologin semantics
+of GDM not implemented — Shell never calls it, verified by
+producer-side audit: only `CreateTransientDisplay` is used by
+libgdm's goto-login path).
+
+### 31.2 Design (minimum correct surface)
+
+- **Bridge:** factory requests become async token operations
+  (GLib thread) → queued Qt slot `createTransientDisplay(token, seat)`
+  → `SeatManager::ensureGreeterDisplay(seat)` (new API: returns the
+  existing greeter-running display or creates exactly one; missing
+  seat = failure, never seat0 fallback) → parked
+  `GDBusMethodInvocation`s replied from `deliver_display_result`.
+  Concurrent calls for the same seat share one token/creation
+  (GLib-side pending map + 10 s timeout).
+- **Display objects:** register a minimal
+  `org.gnome.DisplayManager.Display` (+ empty `LocalDisplay`)
+  object per greeter display at
+  `/org/gnome/DisplayManager/Displays/<seat>-<vt>` (GetId/GetSeatId/
+  IsLocal=true/IsInitial=false; session id empty — documented),
+  replaced per seat and unregistered at subsystem stop.
+- `CreateUserDisplay`: same ensure-greeter flow after existing
+  uid validation (autologin-user semantics explicitly not
+  implemented; documented). `DestroyUserDisplay`: remains a
+  validated no-op success (destroying a live greeter mid-auth is
+  unsafe; Shell never calls it).
+- No explicit VT jump on creation (parity with upstream
+  `switchToGreeter`: the new weston greeter display server takes
+  its VT on start); teardown/switch-back VT movement remains the
+  existing `displayStopped` machinery.
+- Known limits going in: daemon restart leaves the pre-restart
+  greeter logind session running but untracked (upstream SDDM
+  restart behavior generally); multi-seat beyond seat0 validated
+  by code path + single-seat VM only; VT_OPENQRY failure path
+  code-inspected only.
