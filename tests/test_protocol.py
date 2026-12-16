@@ -11,6 +11,7 @@ Requires: dbus-daemon, the built ./sddm-gnome-compat (test build).
 """
 import os
 import pwd
+import shutil
 import signal
 import subprocess
 import sys
@@ -307,12 +308,15 @@ def main():
 
         # Cross-UID race: root bypasses fs perms (0600) but the daemon's
         # peer-credential observer must still reject uid 0.
-        race_root = subprocess.run(
-            ["doas", sys.executable, "-c", race_code, addr, USERNAME],
-            capture_output=True, text=True, timeout=20)
-        check("different-uid (root) private connection rejected",
-              "RACE_REJECTED" in race_root.stdout,
-              f"out={(race_root.stdout + race_root.stderr).strip()[:160]}")
+        if shutil.which("doas") is None:
+            print("[SKIP] different-uid (root) test: doas unavailable")
+        else:
+            race_root = subprocess.run(
+                ["doas", sys.executable, "-c", race_code, addr, USERNAME],
+                capture_output=True, text=True, timeout=20)
+            check("different-uid (root) private connection rejected",
+                  "RACE_REJECTED" in race_root.stdout,
+                  f"out={(race_root.stdout + race_root.stderr).strip()[:160]}")
 
         # Extension negotiation accepted.
         pc.call(None, SESSION_PATH, VERIFIER, "EnableExtensions",

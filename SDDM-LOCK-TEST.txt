@@ -1,0 +1,74 @@
+SDDM + GNOME lock recovery / rollback
+======================================
+Verified in a disposable Fedora 45 VM (2026-12-16, RESEARCH.md §27).
+Commands are identical at a local tty (Ctrl+Alt+F3, log in) and over SSH.
+Replace nothing enclosed in <...>.
+
+A. STOP THE COMPAT SERVICE ONLY (keep SDDM as display manager)
+--------------------------------------------------------------
+  sudo systemctl stop sddm-gnome-compat.service
+  sudo systemctl disable sddm-gnome-compat.service
+  # GNOME lock will be disabled again (Screen Lock disabled notice);
+  # SDDM login itself is unaffected.
+
+B. FULL ROLLBACK TO GDM (recommended recovery path)
+---------------------------------------------------
+  sudo systemctl stop sddm-gnome-compat.service
+  sudo systemctl disable sddm-gnome-compat.service
+  sudo systemctl disable sddm.service
+  sudo systemctl enable --force gdm.service
+  # On Fedora Workstation the default target is already graphical;
+  # on cloud/minimal images ensure it is:
+  sudo systemctl set-default graphical.target
+  sync
+  sudo systemctl reboot
+
+  After reboot, verify:
+    systemctl is-enabled gdm sddm
+    # expect: gdm enabled, sddm disabled
+    busctl --system get-property org.gnome.DisplayManager \
+      /org/gnome/DisplayManager/Manager \
+      org.gnome.DisplayManager.Manager Version
+    # expect: s "51.2" (or the installed GDM version)
+  Log in, press Super+L: the native GDM/GNOME lock screen must appear,
+  your password must unlock it, and a wrong password must be rejected.
+
+  Optionally remove the compat package entirely (GDM stays as DM):
+    sudo dnf remove sddm-gnome-compat
+  This removes the binary, unit, D-Bus policy and PAM service files.
+  It does not remove or alter GDM or SDDM packages/configuration.
+
+C. EMERGENCY (display manager fails to start at all)
+-----------------------------------------------------
+  1. Boot to a tty (Ctrl+Alt+F3, or rescue/bootloader entry).
+  2. Log in as root (or with sudo) and run section B commands.
+  3. If sddm-gnome-compat is crash-looping and starving the boot:
+       sudo systemctl stop sddm-gnome-compat.service
+       sudo systemctl mask sddm-gnome-compat.service   # until repaired
+     then section B, then optionally:
+       sudo systemctl unmask sddm-gnome-compat.service
+
+D. RE-ENABLE COMPAT (after a rollback, if desired)
+---------------------------------------------------
+  sudo dnf install -y sddm-gnome-compat   # or reinstall the built RPM
+  sudo systemctl enable --force sddm.service
+  sudo systemctl enable sddm-gnome-compat.service
+  sync
+  sudo systemctl reboot
+  # Note package ordering: the compat unit declares
+  # Before=display-manager.service so it owns
+  # org.gnome.DisplayManager before SDDM starts any session
+  # (GNOME Shell probes it exactly once at startup).
+
+Notes
+-----
+- The compat unit has Conflicts=gdm.service and the daemon refuses to
+  start if org.gnome.DisplayManager is already owned. Never run GDM
+  and sddm-gnome-compat at the same time; enabling one stops the other.
+- Do not edit /etc/pam.d/sddm, /etc/pam.d/gdm-* or
+  /usr/lib/pam.d/gdm-* when rolling back: those files are owned by the
+  sddm/gdm packages and are not modified by sddm-gnome-compat
+  (it only adds /usr/lib/pam.d/sddm-gnome-unlock-*, removed above).
+- If GNOME still shows "Screen Lock disabled" after a rollback reboot,
+  you are probably still in an SDDM-launched session started before the
+  rollback: log out completely or reboot (section B ends in reboot).

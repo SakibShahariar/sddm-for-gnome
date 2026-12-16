@@ -1,0 +1,30 @@
+name: build-and-test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    container:
+      image: fedora:45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: |
+          dnf install -y gcc glib2-devel pam-devel dbus-daemon \
+            python3-gobject shadow-utils
+      - name: Warning-free production build
+        run: make clean && make
+      - name: Protocol probe (spec dump)
+        run: python3 tests/protocol_probe.py
+      - name: Test build + protocol/security suite (non-root)
+        # The worker's test-PAM mode refuses to run as root by design;
+        # the container default user is root, so run tests as a
+        # dedicated unprivileged user.
+        run: |
+          make test-build
+          useradd -m tester
+          su tester -c 'python3 tests/test_protocol.py'
