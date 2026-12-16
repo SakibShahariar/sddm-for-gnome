@@ -1,0 +1,449 @@
+#!/usr/bin/env python3
+"""Protocol/security integration tests for sddm-gnome-compat.
+
+Runs the real daemon binary (built with `make test-build`) against a
+private dbus-daemon with a fake logind/SDDM Seat. PAM is exercised via
+the worker's compile-time test mode (non-root only; see worker.c) —
+real PAM stacks are tested in the VM (see RESEARCH.md §15/§22).
+
+Usage: python3 tests/test_protocol.py
+Requires: dbus-daemon, the built ./sddm-gnome-compat (test build).
+"""
+import os
+import pwd
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+import gi
+
+gi.require_version("Gio", "2.0")
+from gi.repository import Gio, GLib  # noqa: E402
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BIN = os.path.join(ROOT, "sddm-gnome-compat")
+MANAGER = "org.gnome.DisplayManager.Manager"
+MANAGER_PATH = "/org/gnome/DisplayManager/Manager"
+FACTORY_PATH = "/org/gnome/DisplayManager/LocalDisplayFactory"
+FACTORY = "org.gnome.DisplayManager.LocalDisplayFactory"
+VERIFIER = "org.gnome.DisplayManager.UserVerifier"
+SESSION_PATH = "/org/gnome/DisplayManager/Session"
+USERNAME = pwd.getpwuid(os.getuid()).pw_name
+
+results = []
+
+
+def check(name, cond, detail=""):
+    status = "PASS" if cond else "FAIL"
+    results.append((name, bool(cond)))
+    print(f"[{status}] {name} {detail}", flush=True)
+    return cond
+
+
+def pump_until(cond, timeout=8.0):
+    ctx = GLib.MainContext.default()
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if cond():
+            return True
+        ctx.iteration(False)
+        time.sleep(0.005)
+    return cond()
+
+
+class Client:
+    def __init__(self, conn):
+        self.conn = conn
+        self.signals = []  # (member, params)
+        self._sub = conn.signal_subscribe(
+            None, VERIFIER, None, SESSION_PATH, None,
+            Gio.DBusSignalFlags.NONE, self._on_signal, None)
+
+    def _on_signal(self, conn, sender, path, iface, member, params, data):
+        self.signals.append((member, params))
+
+    def call(self, dest, path, iface, method, params=None, reply_type=None,
+             timeout_ms=5000):
+        return self.conn.call_sync(
+            dest, path, iface, method, params, reply_type,
+            Gio.DBusCallFlags.NONE, timeout_ms, None)
+
+    def manager(self, method, params=None, reply_type=None):
+        return self.call("org.gnome.DisplayManager", MANAGER_PATH,
+                         MANAGER, method, params, reply_type)
+
+    def wait_signal(self, member, timeout=8.0, since=0):
+        return pump_until(
+            lambda: any(m == member for m, _ in self.signals[since:]),
+            timeout)
+
+    def count_signal(self, member):
+        return sum(1 for m, _ in self.signals if m == member)
+
+
+def connect_private(address):
+    return Gio.DBusConnection.new_for_address_sync(
+        address, Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT, None, None)
+
+
+def error_name(exc):
+    return getattr(exc, "name", "") or str(exc)
+
+
+def child_pids(ppid):
+    kids = []
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
+            continue
+        try:
+            with open(f"/proc/{name}/stat", encoding="utf-8") as fh:
+                data = fh.read()
+            fields = data[data.rindex(")") + 2:].split()
+            if int(fields[1]) == ppid:
+                kids.append(int(name))
+        except (OSError, ValueError, IndexError):
+            continue
+    return kids
+
+
+class Harness:
+    def __init__(self):
+        self.tmp = tempfile.mkdtemp(prefix="compat-test-")
+        self.bus_addr = f"unix:path={self.tmp}/bus"
+        self.log_path = f"{self.tmp}/fake-logind.log"
+        self.procs = []
+        self.daemon = None
+        self.daemon_mode = None
+
+    def start_infra(self):
+        out = subprocess.check_output(
+            ["dbus-daemon", "--session",
+             f"--address={self.bus_addr}", "--fork", "--print-pid"],
+            text=True)
+        self.bus_pid = int(out.strip().splitlines()[-1])
+        env = dict(os.environ, DBUS_SYSTEM_BUS_ADDRESS=self.bus_addr,
+                   FAKE_UID=str(os.getuid()), FAKE_USERNAME=USERNAME,
+                   FAKE_LOGIND_LOG=self.log_path)
+        self.env = env
+        os.environ["DBUS_SYSTEM_BUS_ADDRESS"] = self.bus_addr
+        fake = subprocess.Popen(
+            [sys.executable, os.path.join(ROOT, "tests", "fake_logind.py")],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True)
+        self.procs.append(fake)
+        self.fake = fake
+        self.sysconn = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+        self.client = Client(self.sysconn)
+        ok = pump_until(lambda: self._name_owned("org.freedesktop.login1"))
+        check("infra: fake logind acquired name", ok)
+
+    def _name_owned(self, name):
+        try:
+            reply = self.client.call(
+                "org.freedesktop.DBus", "/org/freedesktop/DBus",
+                "org.freedesktop.DBus", "ListNames", None,
+                GLib.VariantType("(as)"))
+            return name in reply.unpack()[0]
+        except GLib.Error:
+            return False
+
+    def start_daemon(self, mode):
+        if self.daemon is not None:
+            self.stop_daemon()
+        runtime = f"{self.tmp}/reauth-{mode}"
+        env = dict(self.env, COMPAT_TEST_PAM_MODE=mode)
+        proc = subprocess.Popen(
+            [BIN, "--runtime-dir", runtime],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True)
+        self.daemon = proc
+        self.daemon_mode = mode
+        ok = pump_until(lambda: self._name_owned("org.gnome.DisplayManager"))
+        check(f"daemon({mode}): acquired org.gnome.DisplayManager", ok,
+              f"rc={proc.poll()}")
+        return proc
+
+    def stop_daemon(self):
+        if self.daemon is not None:
+            self.daemon.terminate()
+            try:
+                self.daemon.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.daemon.kill()
+                self.daemon.wait(timeout=5)
+            self.daemon = None
+
+    def log_text(self):
+        try:
+            with open(self.log_path, encoding="utf-8") as fh:
+                return fh.read()
+        except OSError:
+            return ""
+
+    def clear_log(self):
+        try:
+            open(self.log_path, "w", encoding="utf-8").close()
+        except OSError:
+            pass
+
+    def stop_all(self):
+        self.stop_daemon()
+        for p in self.procs:
+            p.terminate()
+        for p in self.procs:
+            try:
+                p.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                p.kill()
+        try:
+            os.kill(self.bus_pid, signal.SIGTERM)
+        except (ProcessLookupError, AttributeError):
+            pass
+
+
+def expect_error(fn):
+    try:
+        fn()
+    except GLib.Error as e:
+        return e
+    return None
+
+
+def main():
+    if not os.path.exists(BIN):
+        print("binary missing; run `make test-build` first", file=sys.stderr)
+        return 2
+    h = Harness()
+    h.start_infra()
+    c = h.client
+    try:
+        # --- permit daemon: protocol basics ---
+        h.start_daemon("permit")
+
+        reply = c.manager("RegisterSession")
+        check("RegisterSession no-op ok", reply is not None)
+        reply = c.manager("RegisterDisplay")
+        check("RegisterDisplay no-op ok", reply is not None)
+
+        ver = c.call("org.gnome.DisplayManager", MANAGER_PATH,
+                     "org.freedesktop.DBus.Properties", "Get",
+                     GLib.Variant("(ss)", [MANAGER, "Version"]),
+                     GLib.VariantType("(v)"))
+        _v = ver.unpack()[0]
+        version = _v.unpack() if isinstance(_v, GLib.Variant) else _v
+        check("Manager.Version == 3.6.0",
+              version == "3.6.0", f"got {version!r}")
+
+        err = expect_error(lambda: c.manager("OpenSession", None,
+                                             GLib.VariantType("(s)")))
+        check("OpenSession denied", err is not None and
+              "AccessDenied" in error_name(err), f"err={err}")
+
+        # Cross-user open request must be denied (username uid != caller).
+        err = expect_error(lambda: c.manager(
+            "OpenReauthenticationChannel",
+            GLib.Variant("(s)", ("root",)), GLib.VariantType("(s)")))
+        check("OpenReauth wrong username denied", err is not None and
+              "AccessDenied" in error_name(err), f"err={err}")
+
+        # Unknown username denied.
+        err = expect_error(lambda: c.manager(
+            "OpenReauthenticationChannel",
+            GLib.Variant("(s)", ("no-such-user-xyz",)),
+            GLib.VariantType("(s)")))
+        check("OpenReauth unknown username denied", err is not None,
+              f"err={err}")
+
+        # Valid channel + full password flow.
+        h.clear_log()
+        addr = c.manager("OpenReauthenticationChannel",
+                         GLib.Variant("(s)", (USERNAME,)),
+                         GLib.VariantType("(s)")).unpack()[0]
+        check("OpenReauth returns private address",
+              isinstance(addr, str) and addr.startswith("unix:"),
+              f"addr={addr[:60]}...")
+        pconn = connect_private(addr)
+        pc = Client(pconn)
+        check("private connection accepted from owner pid", pconn is not None)
+
+        # Same-uid race: another process (different pid) must be rejected.
+        race_code = (
+            "import gi,sys\n"
+            "gi.require_version('Gio','2.0')\n"
+            "from gi.repository import Gio,GLib\n"
+            "try:\n"
+            " c=Gio.DBusConnection.new_for_address_sync(sys.argv[1],"
+            " Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT,None,None)\n"
+            " c.call_sync(None,'/org/gnome/DisplayManager/Session',"
+            "'org.gnome.DisplayManager.UserVerifier',"
+            "'BeginVerificationForUser',GLib.Variant('(ss)',"
+            "('gdm-password',sys.argv[2])),None,Gio.DBusCallFlags.NONE,"
+            "3000,None)\n"
+            " print('RACE_ACCEPTED')\n"
+            "except Exception as e:\n"
+            " print('RACE_REJECTED',e)\n"
+        )
+        race = subprocess.run([sys.executable, "-c", race_code, addr, USERNAME],
+                              capture_output=True, text=True, timeout=20)
+        check("same-uid different-pid private connection rejected",
+              "RACE_REJECTED" in race.stdout,
+              f"out={race.stdout.strip()[:160]}")
+
+        # Extension negotiation accepted.
+        pc.call(None, SESSION_PATH, VERIFIER, "EnableExtensions",
+                GLib.Variant("(as)", ([
+                    "org.gnome.DisplayManager.UserVerifier.ChoiceList",
+                    "org.gnome.DisplayManager.UserVerifier.CustomJSON"],)),
+                None)
+        check("EnableExtensions accepted", True)
+
+        # Bogus services denied before any conversation starts.
+        err = expect_error(lambda: pc.call(
+            None, SESSION_PATH, VERIFIER, "BeginVerificationForUser",
+            GLib.Variant("(ss)", ("gdm-autologin", USERNAME)),
+            None))
+        check("daemon-only service denied", err is not None and
+              "AccessDenied" in error_name(err), f"err={err}")
+        err = expect_error(lambda: pc.call(
+            None, SESSION_PATH, VERIFIER, "BeginVerificationForUser",
+            GLib.Variant("(ss)", ("../../etc/passwd", USERNAME)),
+            None))
+        check("path-like service denied", err is not None, f"err={err}")
+        err = expect_error(lambda: pc.call(
+            None, SESSION_PATH, VERIFIER, "BeginVerificationForUser",
+            GLib.Variant("(ss)", ("gdm-smartcard", USERNAME)),
+            None))
+        check("smartcard reports ServiceUnavailable error", err is not None and
+              "ServiceUnavailable" in error_name(err), f"err={err}")
+        err = expect_error(lambda: pc.call(
+            None, SESSION_PATH, VERIFIER, "BeginVerificationForUser",
+            GLib.Variant("(ss)", ("gdm-password", "root")),
+            None))
+        check("cross-username BeginVerification denied", err is not None and
+              "AccessDenied" in error_name(err), f"err={err}")
+
+        # Happy path.
+        since = len(pc.signals)
+        pc.call(None, SESSION_PATH, VERIFIER, "BeginVerificationForUser",
+                GLib.Variant("(ss)", ("gdm-password", USERNAME)),
+                None)
+        check("ConversationStarted signal",
+              pc.wait_signal("ConversationStarted", since=since))
+        check("SecretInfoQuery signal",
+              pc.wait_signal("SecretInfoQuery", since=since))
+        pc.call(None, SESSION_PATH, VERIFIER, "AnswerQuery",
+                GLib.Variant("(ss)", ("gdm-password", "hunter2")),
+                None)
+        check("VerificationComplete signal",
+              pc.wait_signal("VerificationComplete", since=since))
+        ok = pump_until(lambda: "UNLOCK 2" in h.log_text(), timeout=5)
+        check("logind UnlockSession called after success", ok,
+              f"log={h.log_text()!r}")
+
+        # Cancel path on a fresh channel.
+        addr = c.manager("OpenReauthenticationChannel",
+                         GLib.Variant("(s)", (USERNAME,)),
+                         GLib.VariantType("(s)")).unpack()[0]
+        pconn2 = connect_private(addr)
+        pc2 = Client(pconn2)
+        pc2.call(None, SESSION_PATH, VERIFIER, "BeginVerificationForUser",
+                 GLib.Variant("(ss)", ("gdm-password", USERNAME)),
+                 None)
+        check("cancel-flow: prompt received",
+              pc2.wait_signal("SecretInfoQuery"))
+        pc2.call(None, SESSION_PATH, VERIFIER, "Cancel", None,
+                 None)
+        check("ConversationStopped after Cancel",
+              pc2.wait_signal("ConversationStopped"))
+        time.sleep(0.3)
+        check("no worker leaked after Cancel",
+              child_pids(h.daemon.pid) == [],
+              f"children={child_pids(h.daemon.pid)}")
+        # Channel must still be usable after cancel.
+        since2 = len(pc2.signals)
+        pc2.call(None, SESSION_PATH, VERIFIER,
+                 "BeginVerificationForUser",
+                 GLib.Variant("(ss)", ("gdm-password", USERNAME)),
+                 None)
+        check("re-begin after Cancel prompts again",
+              pc2.wait_signal("SecretInfoQuery", since=since2))
+
+        # Disconnect mid-conversation cleans up the worker.
+        pconn2.close_sync(None)
+        time.sleep(0.5)
+        check("no worker leaked after client disconnect",
+              child_pids(h.daemon.pid) == [],
+              f"children={child_pids(h.daemon.pid)}")
+
+        # CreateTransientDisplay via fake SDDM.
+        h.clear_log()
+        reply = c.call("org.gnome.DisplayManager", FACTORY_PATH, FACTORY,
+                       "CreateTransientDisplay", None,
+                       GLib.VariantType("(o)"))
+        disp = reply.unpack()[0]
+        check("CreateTransientDisplay returns object path",
+              isinstance(disp, str) and disp.startswith(
+                  "/org/gnome/DisplayManager/Displays/"),
+              f"disp={disp}")
+        ok = pump_until(lambda: "SWITCH_GREETER" in h.log_text(), timeout=5)
+        check("SDDM SwitchToGreeter invoked", ok)
+
+        # OpenSession already covered; deny daemon: wrong password path.
+        h.start_daemon("deny")
+        h.clear_log()
+        addr = c.manager("OpenReauthenticationChannel",
+                         GLib.Variant("(s)", (USERNAME,)),
+                         GLib.VariantType("(s)")).unpack()[0]
+        pconn = connect_private(addr)
+        pc = Client(pconn)
+        pc.call(None, SESSION_PATH, VERIFIER, "BeginVerificationForUser",
+                GLib.Variant("(ss)", ("gdm-password", USERNAME)),
+                None)
+        check("deny: prompt received", pc.wait_signal("SecretInfoQuery"))
+        pc.call(None, SESSION_PATH, VERIFIER, "AnswerQuery",
+                GLib.Variant("(ss)", ("gdm-password", "wrong")),
+                None)
+        check("deny: VerificationFailed signal",
+              pc.wait_signal("VerificationFailed"))
+        check("deny: ConversationStopped signal",
+              pc.wait_signal("ConversationStopped"))
+        time.sleep(0.5)
+        check("deny: logind UnlockSession NOT called",
+              "UNLOCK" not in h.log_text(), f"log={h.log_text()!r}")
+        # Retry on same channel must be possible.
+        since = len(pc.signals)
+        pc.call(None, SESSION_PATH, VERIFIER, "BeginVerificationForUser",
+                GLib.Variant("(ss)", ("gdm-password", USERNAME)),
+                None)
+        check("deny: retry on same channel prompts again",
+              pc.wait_signal("SecretInfoQuery", since=since))
+        pc.call(None, SESSION_PATH, VERIFIER, "Cancel", None,
+                 None)
+
+        # Unavailable daemon mode.
+        h.start_daemon("unavailable")
+        addr = c.manager("OpenReauthenticationChannel",
+                         GLib.Variant("(s)", (USERNAME,)),
+                         GLib.VariantType("(s)")).unpack()[0]
+        pconn = connect_private(addr)
+        pc = Client(pconn)
+        pc.call(None, SESSION_PATH, VERIFIER, "BeginVerificationForUser",
+                GLib.Variant("(ss)", ("gdm-password", USERNAME)),
+                None)
+        check("unavailable: ServiceUnavailable signal",
+              pc.wait_signal("ServiceUnavailable"))
+    finally:
+        h.stop_all()
+
+    failed = [n for n, ok in results if not ok]
+    print(f"\n{len(results) - len(failed)}/{len(results)} checks passed")
+    if failed:
+        print("FAILED:", ", ".join(failed))
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
