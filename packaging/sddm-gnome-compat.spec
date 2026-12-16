@@ -13,9 +13,10 @@ BuildRequires:  pkgconfig(gio-unix-2.0)
 BuildRequires:  pam-devel
 Requires:       systemd
 Requires:       pam
-# The service implements org.gnome.DisplayManager, the name GDM owns;
-# the two must never be enabled at the same time.
-Conflicts:      gdm
+# NOTE: no package-level Conflicts with gdm on purpose — GDM must remain
+# installable as the rollback display manager. Mutual exclusion is
+# handled at runtime by the unit (Conflicts=gdm.service) and by the
+# daemon refusing to own the name when it is already taken.
 # Intentionally not Requires: sddm — the daemon only needs SDDM's
 # Seat.SwitchToGreeter D-Bus API *if* switch-user is exercised, and
 # must also be usable for diagnosing lock behaviour without it.
