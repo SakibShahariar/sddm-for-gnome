@@ -7,8 +7,7 @@
  * sigwait watcher -> queued quit -> aboutToQuit -> bridge stop.
  * Accepts the standalone harness CLI: --runtime-dir DIR (forwarded
  * via COMPAT_RUNTIME_DIR env, which the C subsystem honors when no
- * config value is set). --gnome-worker dispatch happens before any
- * Qt setup, exactly like the real daemon binary.
+ * config value is set).
  *
  * Bridge events are appended to $COMPAT_BRIDGE_LOG (if set) as
  * "BRIDGE <event> pid=<pid> mainthread=<0|1>" for the test suite.
@@ -51,9 +50,6 @@ public slots:
 
 int main(int argc, char **argv)
 {
-    if (argc > 1 && QString::fromLocal8Bit(argv[1]) == QLatin1String("--gnome-worker"))
-        return gnome_worker_main(argc, argv);
-
     // Parse --runtime-dir like the standalone harness expects.
     for (int i = 1; i + 1 < argc; i++) {
         if (QString::fromLocal8Bit(argv[i]) == QLatin1String("--runtime-dir"))

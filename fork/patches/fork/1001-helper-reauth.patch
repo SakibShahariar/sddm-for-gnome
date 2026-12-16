@@ -1,0 +1,2148 @@
+diff --git a/src/auth/Auth.cpp b/src/auth/Auth.cpp
+index 6ff38ef..3ac329c 100644
+--- a/src/auth/Auth.cpp
++++ b/src/auth/Auth.cpp
+@@ -23,7 +23,9 @@
+ #include "AuthMessages.h"
+ #include "SafeDataStream.h"
+ 
++#include <QtCore/QPointer>
+ #include <QtCore/QProcess>
++#include <QtCore/QTimer>
+ #include <QtCore/QUuid>
+ #include <QtNetwork/QLocalServer>
+ #include <QtNetwork/QLocalSocket>
+@@ -68,6 +70,8 @@ namespace SDDM {
+         QByteArray cookie { };
+         bool autologin { false };
+         bool greeter { false };
++        bool reauthentication { false };
++        QString pamService { };
+         QProcessEnvironment environment { };
+         qint64 id { 0 };
+         static qint64 lastId;
+@@ -345,6 +349,28 @@ namespace SDDM {
+         }
+     }
+ 
++    const QString &Auth::pamService() const {
++        return d->pamService;
++    }
++
++    bool Auth::isReauthentication() const {
++        return d->reauthentication;
++    }
++
++    void Auth::setPamService(const QString &service) {
++        if (service != d->pamService) {
++            d->pamService = service;
++            Q_EMIT pamServiceChanged();
++        }
++    }
++
++    void Auth::setReauthentication(bool on) {
++        if (on != d->reauthentication) {
++            d->reauthentication = on;
++            Q_EMIT reauthenticationChanged();
++        }
++    }
++
+     void Auth::setDisplayServerCommand(const QString &command)
+     {
+         if (d->displayServerCmd != command) {
+@@ -371,18 +397,38 @@ namespace SDDM {
+     }
+ 
+     void Auth::start() {
++#ifdef COMPAT_TESTING
++        // Test builds only: pass the fake-backend selector to the
++        // helper. (Auth::Private's processEnvironment() does not
++        // inherit the parent env on Qt6 — see Stage 4 audit notes.)
++        if (qEnvironmentVariableIsSet("COMPAT_TEST_PAM_MODE")) {
++            QProcessEnvironment env = d->child->processEnvironment();
++            env.insert(QStringLiteral("COMPAT_TEST_PAM_MODE"),
++                       QString::fromUtf8(qgetenv("COMPAT_TEST_PAM_MODE")));
++            d->child->setProcessEnvironment(env);
++        }
++#endif
+         QStringList args;
+         args << QStringLiteral("--socket") << SocketServer::instance()->fullServerName();
+         args << QStringLiteral("--id") << QString::number(d->id);
+-        if (!d->sessionPath.isEmpty())
++        if (d->reauthentication) {
++            // No session is started in reauth mode; the helper must
++            // never reach openSession (enforced helper-side too).
++            args << QStringLiteral("--reauth")
++                 << QStringLiteral("--pam-service")
++                 << (d->pamService.isEmpty()
++                         ? QStringLiteral("sddm-gnome-unlock-password")
++                         : d->pamService);
++        }
++        if (!d->reauthentication && !d->sessionPath.isEmpty())
+             args << QStringLiteral("--start") << d->sessionPath;
+         if (!d->user.isEmpty())
+             args << QStringLiteral("--user") << d->user;
+-        if (d->autologin)
++        if (!d->reauthentication && d->autologin)
+             args << QStringLiteral("--autologin");
+-        if (!d->displayServerCmd.isEmpty())
++        if (!d->reauthentication && !d->displayServerCmd.isEmpty())
+             args << QStringLiteral("--display-server") << d->displayServerCmd;
+-        if (d->greeter)
++        if (!d->reauthentication && d->greeter)
+             args << QStringLiteral("--greeter");
+         d->child->start(QStringLiteral("%1/sddm-helper").arg(QStringLiteral(LIBEXEC_INSTALL_DIR)), args);
+     }
+@@ -398,6 +444,17 @@ namespace SDDM {
+         if (!d->child->waitForFinished(5000))
+             d->child->kill();
+     }
++
++    void Auth::stopAsync() {
++        if (d->child->state() == QProcess::NotRunning)
++            return;
++        d->child->terminate();
++        QPointer<QProcess> child = d->child;
++        QTimer::singleShot(5000, this, [child]() {
++            if (child && child->state() == QProcess::Running)
++                child->kill();
++        });
++    }
+ }
+ 
+ #include "Auth.moc"
+diff --git a/src/auth/Auth.h b/src/auth/Auth.h
+index c78da55..c57f2d7 100644
+--- a/src/auth/Auth.h
++++ b/src/auth/Auth.h
+@@ -53,6 +53,8 @@ namespace SDDM {
+         // not setting NOTIFY for the properties - they should be set only once before calling start
+         Q_PROPERTY(bool autologin READ autologin WRITE setAutologin NOTIFY autologinChanged)
+         Q_PROPERTY(bool greeter READ isGreeter WRITE setGreeter NOTIFY greeterChanged)
++        Q_PROPERTY(QString pamService READ pamService WRITE setPamService NOTIFY pamServiceChanged)
++        Q_PROPERTY(bool reauthentication READ isReauthentication WRITE setReauthentication NOTIFY reauthenticationChanged)
+         Q_PROPERTY(bool verbose READ verbose WRITE setVerbose NOTIFY verboseChanged)
+         Q_PROPERTY(QByteArray cookie READ cookie WRITE setCookie NOTIFY cookieChanged)
+         Q_PROPERTY(QString user READ user WRITE setUser NOTIFY userChanged)
+@@ -94,6 +96,8 @@ namespace SDDM {
+ 
+         bool autologin() const;
+         bool isGreeter() const;
++        const QString &pamService() const;
++        bool isReauthentication() const;
+         bool verbose() const;
+         const QByteArray &cookie() const;
+         const QString &user() const;
+@@ -132,6 +136,19 @@ namespace SDDM {
+          */
+         void setGreeter(bool on = true);
+ 
++        /**
++         * PAM service used in reauthentication mode (ignored otherwise).
++         */
++        void setPamService(const QString &service);
++
++        /**
++         * Reauthentication mode: authenticate only (no session is
++         * started, no session credentials are established beyond
++         * PAM_REINITIALIZE_CRED). Used by the GNOME compat broker;
++         * see Stage 4 audit in the fork's RESEARCH notes.
++         */
++        void setReauthentication(bool on = true);
++
+         /**
+         * Forwards the output of the underlying authenticator to the current process
+         * @param on true if should forward the output
+@@ -173,9 +190,18 @@ namespace SDDM {
+          */
+         void stop();
+ 
++        /**
++         * Terminate the helper asynchronously (kill after 5 s if it
++         * does not exit). For callers that must not block, e.g. the
++         * GNOME compat broker on the main thread during cancel.
++         */
++        void stopAsync();
++
+     Q_SIGNALS:
+         void autologinChanged();
+         void greeterChanged();
++        void pamServiceChanged();
++        void reauthenticationChanged();
+         void verboseChanged();
+         void cookieChanged();
+         void userChanged();
+diff --git a/src/auth/AuthRequest.cpp b/src/auth/AuthRequest.cpp
+index 9ccc2d2..cd1f304 100644
+--- a/src/auth/AuthRequest.cpp
++++ b/src/auth/AuthRequest.cpp
+@@ -32,6 +32,7 @@ namespace SDDM {
+         QList<AuthPrompt*> prompts { };
+         bool finishAutomatically { false };
+         bool finished { true };
++        quint64 generation { 0 };
+     };
+ 
+     AuthRequest::Private::Private(QObject* parent)
+@@ -50,6 +51,10 @@ namespace SDDM {
+             : QObject(parent)
+             , d(new Private(this)) { }
+ 
++    quint64 AuthRequest::generation() const {
++        return d->generation;
++    }
++
+     void AuthRequest::setRequest(const Request *request) {
+         QList<AuthPrompt*> promptsCopy(d->prompts);
+         d->prompts.clear();
+@@ -61,6 +66,7 @@ namespace SDDM {
+                     connect(qap, &AuthPrompt::responseChanged, d, &AuthRequest::Private::responseChanged);
+             }
+             d->finished = false;
++            d->generation++;
+         }
+         Q_EMIT promptsChanged();
+         if (request == nullptr) {
+diff --git a/src/auth/AuthRequest.h b/src/auth/AuthRequest.h
+index b8ef43c..275d0ec 100644
+--- a/src/auth/AuthRequest.h
++++ b/src/auth/AuthRequest.h
+@@ -58,6 +58,12 @@ namespace SDDM {
+         * @return list of the contained prompts
+         */
+         QList<AuthPrompt*> prompts();
++        /**
++         * Monotonically increasing id, bumped on every setRequest()
++         * with a non-null request. Lets consumers detect a fresh
++         * request batch on this reused object.
++         */
++        quint64 generation() const;
+         /**
+         * For QML apps
+         * @return list of the contained prompts
+diff --git a/src/daemon/CMakeLists.txt b/src/daemon/CMakeLists.txt
+index 25c8d8b..3b58ddc 100644
+--- a/src/daemon/CMakeLists.txt
++++ b/src/daemon/CMakeLists.txt
+@@ -25,7 +25,6 @@ set(DAEMON_SOURCES
+     GnomeCompatBridge.cpp
+     GnomeCompatBridge.h
+     gnome/gnome-compat.c
+-    gnome/gnome-worker.c
+     Display.cpp
+     DisplayManager.cpp
+     DisplayServer.cpp
+@@ -67,7 +66,7 @@ qt_add_dbus_interface(DAEMON_SOURCES "${CMAKE_SOURCE_DIR}/data/interfaces/org.fr
+ # GnomeCompatBridge.h). Pure C sources compiled as C.
+ find_package(PkgConfig REQUIRED)
+ pkg_check_modules(GIO REQUIRED gio-unix-2.0)
+-set_source_files_properties(gnome/gnome-compat.c gnome/gnome-worker.c
++set_source_files_properties(gnome/gnome-compat.c
+                             PROPERTIES LANGUAGE C)
+ 
+ add_executable(sddm ${DAEMON_SOURCES})
+diff --git a/src/daemon/DaemonApp.cpp b/src/daemon/DaemonApp.cpp
+index b6c5958..325cd42 100644
+--- a/src/daemon/DaemonApp.cpp
++++ b/src/daemon/DaemonApp.cpp
+@@ -151,12 +151,6 @@ int main(int argc, char **argv) {
+     for (int i = 0; i < argc; i++)
+         arguments << QString::fromLocal8Bit(argv[i]);
+ 
+-    // GNOME PAM worker: fork+exec'd by the embedded compat subsystem
+-    // per reauthentication conversation. Must run before any Qt app
+-    // setup (pure C/PAM path, see gnome/gnome-worker.c).
+-    if (arguments.size() > 1 && arguments.at(1) == QLatin1String("--gnome-worker"))
+-        return gnome_worker_main(argc, argv);
+-
+     if (arguments.contains(QStringLiteral("--help")) || arguments.contains(QStringLiteral("-h"))) {
+         std::cout << "Usage: sddm [options]\n"
+                   << "Options: \n"
+diff --git a/src/daemon/GnomeCompatBridge.cpp b/src/daemon/GnomeCompatBridge.cpp
+index 6ac6e31..2f9933b 100644
+--- a/src/daemon/GnomeCompatBridge.cpp
++++ b/src/daemon/GnomeCompatBridge.cpp
+@@ -5,12 +5,29 @@
+ 
+ #include "GnomeCompatBridge.h"
+ 
++#include "Auth.h"
++#include "AuthPrompt.h"
++#include "AuthRequest.h"
++
+ #include <QDebug>
+ #include <QMetaObject>
++#include <QPointer>
+ #include <QThread>
+ 
+ namespace SDDM {
+ 
++    struct GnomeCompatBridge::BrokerConv {
++        quint64 token { 0 };
++        Auth *auth { nullptr };
++        int nextPrompt { 0 };
++        quint64 requestGeneration { 0 };
++        bool awaitingAnswer { false };
++        bool cancelled { false };
++        bool completed { false };
++        int lastErrorType { -1 }; // Auth::Error of the most recent error signal
++        QString lastErrorMessage;
++    };
++
+     GnomeCompatBridge::GnomeCompatBridge(QObject *parent)
+         : QObject(parent)
+     {
+@@ -19,23 +36,57 @@ namespace SDDM {
+     GnomeCompatBridge::~GnomeCompatBridge()
+     {
+         stop();
++        for (BrokerConv *conv : m_convs) {
++            delete conv->auth;
++            delete conv;
++        }
++        m_convs.clear();
+     }
+ 
+     void GnomeCompatBridge::bridgeCallback(void *data, const char *event, long peerPid)
+     {
+-        // Runs on the GLib thread: queued invocation only, never
+-        // touch Qt state directly here.
++        // Runs on the GLib thread: queued invocation only.
+         QMetaObject::invokeMethod(static_cast<QObject *>(data), "deliverEvent",
+                                   Qt::QueuedConnection,
+                                   Q_ARG(QString, QString::fromUtf8(event)),
+                                   Q_ARG(qint64, static_cast<qint64>(peerPid)));
+     }
+ 
++    void GnomeCompatBridge::authCreateCb(void *data, guint64 token, const char *wireService,
++                                         const char *pamService, const char *username,
++                                         const char *tty)
++    {
++        QMetaObject::invokeMethod(static_cast<QObject *>(data), "createAuth",
++                                  Qt::QueuedConnection,
++                                  Q_ARG(quint64, token),
++                                  Q_ARG(QString, QString::fromUtf8(wireService)),
++                                  Q_ARG(QString, QString::fromUtf8(pamService)),
++                                  Q_ARG(QString, QString::fromUtf8(username)),
++                                  Q_ARG(QString, QString::fromUtf8(tty)));
++    }
++
++    void GnomeCompatBridge::authCancelCb(void *data, guint64 token)
++    {
++        QMetaObject::invokeMethod(static_cast<QObject *>(data), "cancelAuth",
++                                  Qt::QueuedConnection, Q_ARG(quint64, token));
++    }
++
++    void GnomeCompatBridge::authAnswerCb(void *data, guint64 token, const char *answer)
++    {
++        QMetaObject::invokeMethod(static_cast<QObject *>(data), "deliverAnswer",
++                                  Qt::QueuedConnection, Q_ARG(quint64, token),
++                                  Q_ARG(QString, QString::fromUtf8(answer)));
++    }
++
+     bool GnomeCompatBridge::start()
+     {
+         if (m_started)
+             return true;
+         GnomeCompatConfig config{};
++        config.auth.auth_create = &GnomeCompatBridge::authCreateCb;
++        config.auth.auth_cancel = &GnomeCompatBridge::authCancelCb;
++        config.auth.auth_answer = &GnomeCompatBridge::authAnswerCb;
++        config.auth.auth_data = this;
+         m_handle = gnome_compat_start(&config, &GnomeCompatBridge::bridgeCallback, this);
+         m_started = m_handle != nullptr;
+         if (!m_started)
+@@ -70,4 +121,119 @@ namespace SDDM {
+         }
+     }
+ 
++    void GnomeCompatBridge::createAuth(quint64 token, const QString &wireService,
++                                       const QString &pamService, const QString &username,
++                                       const QString &tty)
++    {
++        Q_UNUSED(wireService);
++        Q_UNUSED(tty); // PAM_TTY is not needed for reauthentication
++        auto *conv = new BrokerConv();
++        conv->token = token;
++        conv->auth = new Auth(this);
++        m_convs[token] = conv;
++
++        connect(conv->auth, &Auth::requestChanged, this, [this, conv]() {
++            presentNextPrompt(conv);
++        });
++        connect(conv->auth, &Auth::info, this, [token](const QString &message, Auth::Info) {
++            gnome_compat_deliver_info(token, message.toUtf8().constData(), FALSE);
++        });
++        connect(conv->auth, &Auth::error, this, [this, conv](const QString &message, Auth::Error type) {
++            conv->lastErrorType = static_cast<int>(type);
++            conv->lastErrorMessage = message;
++            gnome_compat_deliver_info(conv->token, message.toUtf8().constData(), TRUE);
++        });
++        connect(conv->auth, &Auth::finished, this, [this, conv](Auth::HelperExitStatus status) {
++            qDebug() << "BROKER finished token=" << conv->token << "status=" << (int)status
++                     << "cancelled=" << conv->cancelled << "lastErr=" << conv->lastErrorType;
++            int result;
++            if (conv->cancelled)
++                result = GNOME_AUTH_CANCELLED;
++            else if (status == Auth::HELPER_SUCCESS)
++                result = GNOME_AUTH_OK;
++            else if (status == Auth::HELPER_OTHER_ERROR)
++                result = GNOME_AUTH_FAIL; // helper crashed / killed
++            else
++                result = conv->lastErrorType == static_cast<int>(Auth::ERROR_INTERNAL)
++                             ? GNOME_AUTH_UNAVAIL
++                             : GNOME_AUTH_FAIL;
++            finishConversation(conv, result, conv->lastErrorMessage);
++        });
++
++        qDebug() << "BROKER createAuth token=" << token << "user=" << username << "pam=" << pamService;
++        conv->auth->setUser(username);
++        conv->auth->setReauthentication(true);
++        conv->auth->setPamService(pamService);
++        conv->auth->start();
++    }
++
++    void GnomeCompatBridge::presentNextPrompt(BrokerConv *conv)
++    {
++        if (conv->completed || conv->cancelled || conv->awaitingAnswer)
++            return;
++        AuthRequest *request = conv->auth->request();
++        // AuthRequest is reused across converse calls; a new
++        // generation means a fresh prompt batch: reset sequencing.
++        if (request->generation() != conv->requestGeneration) {
++            conv->requestGeneration = request->generation();
++            conv->nextPrompt = 0;
++        }
++        const QList<AuthPrompt *> prompts = request->prompts();
++        qDebug() << "BROKER presentNext token=" << conv->token << "gen=" << request->generation()
++                 << "next=" << conv->nextPrompt << "size=" << prompts.size();
++        if (conv->nextPrompt >= prompts.size()) {
++            // Empty here is normal after a completed request batch
++            // (AuthRequest clears prompts on response). The helper
++            // will either send the next batch or exit; never kill it
++            // for an empty list. (Bug found by suite: stopAsync here
++            // killed the helper right after a correct answer.)
++            return;
++        }
++        AuthPrompt *prompt = prompts.at(conv->nextPrompt);
++        conv->awaitingAnswer = true;
++        gnome_compat_deliver_prompt(conv->token, prompt->message().toUtf8().constData(),
++                                    prompt->hidden() ? TRUE : FALSE);
++    }
++
++    void GnomeCompatBridge::deliverAnswer(quint64 token, const QString &answer)
++    {
++        BrokerConv *conv = m_convs.value(token, nullptr);
++        if (!conv || conv->completed || conv->cancelled || !conv->awaitingAnswer)
++            return;
++        AuthRequest *request = conv->auth->request();
++        const QList<AuthPrompt *> prompts = request->prompts();
++        if (conv->nextPrompt >= prompts.size())
++            return;
++        qDebug() << "BROKER deliverAnswer token=" << token << "len=" << answer.size();
++        conv->awaitingAnswer = false;
++        prompts.at(conv->nextPrompt)->setResponse(answer.toUtf8());
++        ++conv->nextPrompt;
++        if (conv->nextPrompt >= prompts.size())
++            request->done();
++        else
++            presentNextPrompt(conv);
++    }
++
++    void GnomeCompatBridge::cancelAuth(quint64 token)
++    {
++        BrokerConv *conv = m_convs.value(token, nullptr);
++        if (!conv || conv->completed)
++            return;
++        conv->cancelled = true;
++        conv->auth->stopAsync();
++    }
++
++    void GnomeCompatBridge::finishConversation(BrokerConv *conv, int result, const QString &message)
++    {
++        if (conv->completed)
++            return;
++        conv->completed = true;
++        const quint64 token = conv->token;
++        m_convs.remove(token);
++        gnome_compat_deliver_complete(token, result,
++                                      message.isEmpty() ? nullptr : message.toUtf8().constData());
++        conv->auth->deleteLater();
++        delete conv;
++    }
++
+ }
+diff --git a/src/daemon/GnomeCompatBridge.h b/src/daemon/GnomeCompatBridge.h
+index 53f557d..950fc8e 100644
+--- a/src/daemon/GnomeCompatBridge.h
++++ b/src/daemon/GnomeCompatBridge.h
+@@ -1,25 +1,30 @@
+ /*
+  * GnomeCompatBridge — Qt-side owner of the embedded GNOME compat
+- * subsystem (Stage 3, Option 2 embedded GLib thread).
++ * subsystem (Stage 3, Option 2; Stage 4 auth broker).
+  *
+  * Copyright (C) 2026 Sakib Shahariar. GPL-2.0-or-later.
+  *
+  * Thread ownership: all channel/GDBus state lives on the GLib thread
+  * inside gnome-compat.c and is never touched from Qt. This object
+- * only starts/stops the subsystem and re-emits bridge events on the
+- * Qt main thread (the C callback runs on the GLib thread and posts
+- * here via queued invocation).
++ * starts/stops the subsystem, brokers sddm-helper/Auth conversations
++ * for the GLib side (one Auth object per conversation token, prompts
++ * decomposed from batched AuthRequests into UserVerifier's
++ * one-at-a-time model), and re-emits lifecycle events on the Qt
++ * main thread via queued invocation.
+  */
+ 
+ #ifndef SDDM_GNOMECOMPATBRIDGE_H
+ #define SDDM_GNOMECOMPATBRIDGE_H
+ 
+ #include <QObject>
++#include <QHash>
+ 
+ #include "gnome/gnome-compat.h"
+ 
+ namespace SDDM {
+ 
++    class Auth;
++
+     class GnomeCompatBridge : public QObject {
+         Q_OBJECT
+     public:
+@@ -37,9 +42,24 @@ namespace SDDM {
+ 
+     public slots:
+         void deliverEvent(const QString &event, qint64 peerPid);
++        // Broker slots invoked (queued) from the GLib thread:
++        void createAuth(quint64 token, const QString &wireService,
++                        const QString &pamService, const QString &username,
++                        const QString &tty);
++        void cancelAuth(quint64 token);
++        void deliverAnswer(quint64 token, const QString &answer);
+ 
+     private:
++        struct BrokerConv;
+         static void bridgeCallback(void *data, const char *event, long peerPid);
++        static void authCreateCb(void *data, guint64 token, const char *wireService,
++                                 const char *pamService, const char *username,
++                                 const char *tty);
++        static void authCancelCb(void *data, guint64 token);
++        static void authAnswerCb(void *data, guint64 token, const char *answer);
++        void presentNextPrompt(BrokerConv *conv);
++        void finishConversation(BrokerConv *conv, int result, const QString &message);
++        QHash<quint64, BrokerConv *> m_convs;
+         GnomeCompat *m_handle { nullptr };
+         bool m_started { false };
+     };
+diff --git a/src/daemon/gnome/gnome-compat.c b/src/daemon/gnome/gnome-compat.c
+index e33c685..6fb4160 100644
+--- a/src/daemon/gnome/gnome-compat.c
++++ b/src/daemon/gnome/gnome-compat.c
+@@ -9,13 +9,70 @@
+  *
+  * Thread ownership: everything in this file runs on the dedicated
+  * GLib thread spawned by gnome_compat_start() (see gnome-compat.h).
+- * The daemon itself never runs PAM: each conversation forks a worker
+- * (./gnome-worker.c, re-exec of the daemon binary as --gnome-worker)
+- * performing one reauthentication PAM transaction over a socketpair.
++ * The daemon itself never runs PAM: each conversation is brokered
++ * to sddm-helper via Auth (see GnomeCompatBridge), which performs
++ * one reauthentication PAM transaction per helper process.
+  */
+ #define _GNU_SOURCE
+ #include "gnome-compat.h"
+-#include "gnome-protocol.h"
++#include <stdio.h>
++#include <poll.h>
++#include <sys/socket.h>
++#include <glib/gstdio.h>
++#include <sys/syscall.h>
++#include <gio/gio.h>
++#include <gio/gunixsocketaddress.h>
++
++/* pidfd helpers (Linux 5.3+). Returns fd or -1. */
++static int
++compat_pidfd_open (pid_t pid)
++{
++#ifndef SYS_pidfd_open
++#  define SYS_pidfd_open 434
++#endif
++    return (int) syscall (SYS_pidfd_open, pid, 0);
++}
++
++/* Returns TRUE if process referred to by pidfd has exited. */
++static gboolean
++compat_pidfd_exited (int pidfd)
++{
++    struct pollfd pfd = { .fd = pidfd, .events = POLLIN };
++    int pr;
++    do {
++        pr = poll (&pfd, 1, 0);
++    } while (pr < 0 && errno == EINTR);
++    return pr > 0 && (pfd.revents & POLLIN);
++}
++
++/* Start time (field 22 of /proc/<pid>/stat), 0 on error. Distinguishes
++ * pid reuse: same pid, different starttime => different process. */
++static guint64
++compat_proc_starttime (pid_t pid)
++{
++    char path[64];
++    snprintf (path, sizeof path, "/proc/%d/stat", (int) pid);
++    char *content = NULL;
++    if (!g_file_get_contents (path, &content, NULL, NULL))
++        return 0;
++    /* comm is in parens and may contain spaces: parse after last ')'. */
++    char *rp = strrchr (content, ')');
++    if (rp == NULL) {
++        g_free (content);
++        return 0;
++    }
++    /* Tokens after ')' start at field 3 (state). starttime is field 22,
++     * i.e. token index 22-3 = 19. */
++    char *save = NULL;
++    char *tok = strtok_r (rp + 1, " ", &save);
++    guint64 val = 0;
++    for (int idx = 0; tok != NULL && idx < 19; idx++)
++        tok = strtok_r (NULL, " ", &save);
++    if (tok != NULL)
++        val = g_ascii_strtoull (tok, NULL, 10);
++    g_free (content);
++    return val;
++}
+ 
+ #include <grp.h>
+ #include <pwd.h>
+@@ -24,6 +81,8 @@
+ #include <sys/file.h>
+ #include <sys/wait.h>
+ #include <pthread.h>
++#include <poll.h>
++#include <sys/syscall.h>
+ 
+ #define COMPAT_NAME "org.gnome.DisplayManager"
+ #define MANAGER_PATH "/org/gnome/DisplayManager/Manager"
+@@ -194,6 +253,7 @@ typedef struct {
+     gint fail_window_sec;
+     gint rate_window_sec;
+     gint conversation_timeout_sec;
++    GnomeAuthCallbacks auth;
+ } Options;
+ 
+ static Options opt;
+@@ -201,24 +261,30 @@ static GDBusConnection *system_conn = NULL;
+ static GMainLoop *main_loop = NULL;
+ static char *self_exe = NULL;
+ static GHashTable *channels_by_session; /* session_id -> Channel* */
++static GHashTable *conv_by_token;       /* token -> Conversation* */
++static guint64 next_conv_token = 1;
+ static guint64 next_channel_id = 1;
+ 
+ typedef struct Channel Channel;
+ typedef struct Conversation Conversation;
+ 
++enum {
++    CANCEL_NONE = 0,
++    CANCEL_USER = 1,
++    CANCEL_DEADLINE = 2,
++    CANCEL_REPORT = 3
++};
++
+ struct Conversation {
+     Channel *channel;
+     char *service;      /* wire name, e.g. "gdm-password" */
+     char *pam_service;  /* local PAM service name */
+-    GPid pid;
+-    int sock_fd;        /* socketpair end to worker, -1 when closed */
+-    GSource *io_source;       /* borrowed from glib_ctx, NULL when gone */
+-    GSource *child_watch;
+-    GSource *deadline_source;
+-    GString *rxbuf;
+-    gboolean pending_answer;
+-    gboolean started;   /* ConversationStarted emitted */
+-    gboolean done;      /* result handled / being cleaned up */
++    guint64 token;      /* broker conversation token */
++    GSource *deadline_source; /* borrowed from glib_ctx, NULL when gone */
++    gboolean prompt_outstanding; /* a prompt awaits AnswerQuery */
++    gboolean started;            /* ConversationStarted emitted */
++    int cancel_kind;    /* CANCEL_* */
++    gboolean done;      /* terminal completion handled */
+     gboolean cleaned;   /* conversation_cleanup() already ran */
+ };
+ 
+@@ -549,21 +615,16 @@ logind_unlock_session (const char *session_id)
+ /* ------------------------------------------------------------------ */
+ /* Worker management                                                  */
+ 
+-static void
+-conv_kill_worker (Conversation *conv)
+-{
+-    if (conv->pid > 1)
+-        kill (conv->pid, SIGTERM);
+-}
+-
+ static gboolean
+ conv_deadline_cb (gpointer user_data)
+ {
+     Conversation *conv = user_data;
+     Channel *ch = conv->channel;
+     conv->deadline_source = NULL; /* this source is being removed */
+-    g_warning ("conversation %s timed out, killing worker",
+-               conv->service);
++    if (conv->done || conv->cancel_kind != CANCEL_NONE)
++        return G_SOURCE_REMOVE;
++    conv->cancel_kind = CANCEL_DEADLINE;
++    g_warning ("conversation %s timed out, cancelling auth", conv->service);
+     if (ch->client_conn != NULL) {
+         emit_verifier_signal (ch, "VerificationFailed",
+                               g_variant_new ("(s)", conv->service));
+@@ -571,288 +632,224 @@ conv_deadline_cb (gpointer user_data)
+                               g_variant_new ("(s)", conv->service));
+     }
+     conv->done = TRUE;
++    if (opt.auth.auth_cancel != NULL)
++        opt.auth.auth_cancel (opt.auth.auth_data, conv->token);
+     conversation_cleanup (conv);
+     return G_SOURCE_REMOVE;
+ }
+ 
++/* Detach a conversation: destroy its deadline source, drop it from
++ * both maps, free it. The broker owns the helper process; detach
++ * never touches it (cancellation is requested separately). */
+ static void
+ conversation_cleanup (Conversation *conv)
+ {
+     if (conv->cleaned)
+         return;
+     conv->cleaned = TRUE;
+-    if (conv->io_source != NULL) {
+-        g_source_destroy (conv->io_source);
+-        conv->io_source = NULL;
+-    }
+-    if (conv->child_watch != NULL) {
+-        g_source_destroy (conv->child_watch);
+-        conv->child_watch = NULL;
+-    }
+     if (conv->deadline_source != NULL) {
+         g_source_destroy (conv->deadline_source);
+         conv->deadline_source = NULL;
+     }
+-    if (conv->sock_fd >= 0) {
+-        close (conv->sock_fd);
+-        conv->sock_fd = -1;
+-    }
+-    if (conv->pid > 1) {
+-        /* Reap avoidance: child watch removed above, so reap manually
+-         * if it has exited; otherwise SIGTERM then SIGKILL. */
+-        int status;
+-        pid_t r = waitpid (conv->pid, &status, WNOHANG);
+-        if (r == 0) {
+-            kill (conv->pid, SIGTERM);
+-            /* brief grace is handled by PDEATHSIG on daemon exit;
+-             * a zombie here is reaped by SIGCHLD default? No: GLib
+-             * child watches are removed, so waitpid blocking with
+-             * timeout loop: */
+-            for (int i = 0; i < 20; i++) {
+-                if (waitpid (conv->pid, &status, WNOHANG) == conv->pid)
+-                    break;
+-                g_usleep (50 * 1000);
+-            }
+-            kill (conv->pid, SIGKILL);
+-            waitpid (conv->pid, &status, 0);
+-        }
+-        conv->pid = -1;
+-    }
+     g_hash_table_remove (conv->channel->conversations, conv->service);
+-    g_string_free (conv->rxbuf, TRUE);
++    if (conv_by_token != NULL)
++        g_hash_table_remove (conv_by_token,
++                             (gpointer) (guintptr) conv->token);
+     g_free (conv->service);
+     g_free (conv->pam_service);
+     g_free (conv);
+ }
+ 
++static Conversation *
++find_conversation_by_token (guint64 token)
++{
++    if (conv_by_token == NULL)
++        return NULL;
++    return g_hash_table_lookup (conv_by_token, (gpointer) (guintptr) token);
++}
++
++/* ------------------------------------------------------------------ */
++/* Broker -> GLib delivery (Stage 4)                                  */
++/*                                                                    */
++/* The Qt broker (GnomeCompatBridge) runs sddm-helper conversations  */
++/* and posts results here. Public deliver_* entry points may be      */
++/* called from any thread; work is marshalled onto the GLib thread   */
++/* with g_main_context_invoke_full. Channel/conversation state is    */
++/* GLib-thread-only.                                                  */
++
++typedef struct {
++    guint64 token;
++    int kind; /* 0 prompt, 1 info, 2 complete */
++    char *text;
++    gboolean flag; /* prompt: secret; info: problem */
++    int result;
++    char *message;
++} DeliverTask;
++
+ static void
+-conv_child_watch (GPid pid, gint status, gpointer data)
++deliver_task_free (gpointer data)
+ {
+-    Conversation *conv = data;
+-    (void) pid; (void) status;
+-    conv->child_watch = NULL; /* source auto-removed after dispatch */
+-    if (!conv->done) {
+-        conv->done = TRUE;
+-        if (conv->channel->client_conn != NULL) {
+-            emit_verifier_signal (conv->channel, "VerificationFailed",
+-                                  g_variant_new ("(s)", conv->service));
+-            emit_verifier_signal (conv->channel, "ConversationStopped",
+-                                  g_variant_new ("(s)", conv->service));
+-        }
+-    }
+-    conversation_cleanup (conv);
++    DeliverTask *task = data;
++    g_free (task->text);
++    g_free (task->message);
++    g_free (task);
+ }
+ 
+ static gboolean
+-conv_io_cb (int fd, GIOCondition condition, gpointer data)
++deliver_task_cb (gpointer data)
+ {
+-    Conversation *conv = data;
++    DeliverTask *task = data;
++    Conversation *conv = find_conversation_by_token (task->token);
++    if (conv == NULL)
++        return G_SOURCE_REMOVE;
+     Channel *ch = conv->channel;
+-    (void) fd;
+-
+-    /* Data arriving together with HUP (worker wrote a result frame
+-     * and exited immediately) must be read first: only treat HUP as
+-     * EOF when no IN is pending, and re-check HUP after draining. */
+-    if ((condition & (G_IO_HUP | G_IO_ERR)) && !(condition & G_IO_IN)) {
+-        goto eof;
+-    }
+-    if (condition & G_IO_IN) {
+-        char buf[4096];
+-        ssize_t n = read (conv->sock_fd, buf, sizeof buf);
+-        if (n <= 0)
+-            goto eof;
+-        g_string_append_len (conv->rxbuf, buf, (gsize) n);
+-        /* Parse complete frames. */
+-        while (conv->rxbuf->len >= 8) {
+-            guint32 type32, len32;
+-            memcpy (&type32, conv->rxbuf->str, 4);
+-            memcpy (&len32, conv->rxbuf->str + 4, 4);
+-            if (conv->rxbuf->len < 8 + (gsize) len32)
+-                break;
+-            char ftype = (char) (unsigned char) type32;
+-            char *payload = g_malloc (len32 + 1);
+-            memcpy (payload, conv->rxbuf->str + 8, len32);
+-            payload[len32] = '\0';
+-            g_string_erase (conv->rxbuf, 0, 8 + len32);
+-
+-            if (ftype == FRAME_READY) {
++
++    if (task->kind == 0) { /* prompt */
++        if (conv->done || conv->cancel_kind != CANCEL_NONE)
++            return G_SOURCE_REMOVE;
++        conv->prompt_outstanding = TRUE;
++        if (ch->client_conn != NULL) {
++            if (!conv->started) {
+                 conv->started = TRUE;
+-                if (ch->client_conn != NULL)
+-                    emit_verifier_signal (ch, "ConversationStarted",
+-                                          g_variant_new ("(s)", conv->service));
+-            } else if (ftype == FRAME_PROMPT_OFF) {
+-                conv->pending_answer = TRUE;
+-                if (ch->client_conn != NULL)
+-                    emit_verifier_signal (ch, "SecretInfoQuery",
+-                                          g_variant_new ("(ss)", conv->service, payload));
+-            } else if (ftype == FRAME_PROMPT_ON) {
+-                conv->pending_answer = TRUE;
+-                if (ch->client_conn != NULL)
+-                    emit_verifier_signal (ch, "InfoQuery",
+-                                          g_variant_new ("(ss)", conv->service, payload));
+-            } else if (ftype == FRAME_TEXT_INFO) {
+-                if (ch->client_conn != NULL)
+-                    emit_verifier_signal (ch, "Info",
+-                                          g_variant_new ("(ss)", conv->service, payload));
+-                frame_write (conv->sock_fd, FRAME_ACK, NULL, 0);
+-            } else if (ftype == FRAME_ERROR_MSG) {
+-                if (ch->client_conn != NULL)
+-                    emit_verifier_signal (ch, "Problem",
+-                                          g_variant_new ("(ss)", conv->service, payload));
+-                frame_write (conv->sock_fd, FRAME_ACK, NULL, 0);
+-            } else if (ftype == FRAME_RESULT_OK) {
+-                conv->done = TRUE;
+-                if (ch->client_conn != NULL)
+-                    emit_verifier_signal (ch, "VerificationComplete",
+-                                          g_variant_new ("(s)", conv->service));
+-                /* Load-bearing: Shell deactivates on logind Unlock. */
+-                clear_pam_failures (ch->uid);
+-                logind_unlock_session (ch->session_id);
+-                wipe_free (payload, len32 + 1);
+-                conversation_cleanup (conv);
+-                channel_close (ch);
+-                return G_SOURCE_REMOVE;
+-            } else if (ftype == FRAME_RESULT_FAIL) {
+-                conv->done = TRUE;
+-                if (ch->client_conn != NULL) {
+-                    emit_verifier_signal (ch, "VerificationFailed",
+-                                          g_variant_new ("(s)", conv->service));
+-                    emit_verifier_signal (ch, "ConversationStopped",
+-                                          g_variant_new ("(s)", conv->service));
+-                }
+-                ch->failed_attempts++;
+-                record_pam_failure (ch->uid);
+-                gboolean close_channel = ch->failed_attempts >= MAX_FAILED_ATTEMPTS;
+-                wipe_free (payload, len32 + 1);
+-                conversation_cleanup (conv);
+-                if (close_channel)
+-                    channel_close (ch);
+-                return G_SOURCE_REMOVE;
+-            } else if (ftype == FRAME_RESULT_UNAVAIL) {
+-                conv->done = TRUE;
+-                if (ch->client_conn != NULL) {
+-                    emit_verifier_signal (ch, "ServiceUnavailable",
+-                                          g_variant_new ("(ss)", conv->service, payload));
+-                    emit_verifier_signal (ch, "ConversationStopped",
+-                                          g_variant_new ("(s)", conv->service));
+-                }
+-                wipe_free (payload, len32 + 1);
+-                conversation_cleanup (conv);
+-                return G_SOURCE_REMOVE;
++                emit_verifier_signal (ch, "ConversationStarted",
++                                      g_variant_new ("(s)", conv->service));
++            }
++            emit_verifier_signal (ch, task->flag ? "SecretInfoQuery" : "InfoQuery",
++                                  g_variant_new ("(ss)", conv->service, task->text));
++        }
++        return G_SOURCE_REMOVE;
++    }
++
++    if (task->kind == 1) { /* info/problem */
++        if (!conv->done && ch->client_conn != NULL) {
++            if (!conv->started) {
++                conv->started = TRUE;
++                emit_verifier_signal (ch, "ConversationStarted",
++                                      g_variant_new ("(s)", conv->service));
+             }
+-            wipe_free (payload, len32 + 1);
+-            if (conv->done)
+-                return G_SOURCE_REMOVE;
++            emit_verifier_signal (ch, task->flag ? "Problem" : "Info",
++                                  g_variant_new ("(ss)", conv->service, task->text));
+         }
+-        /* Drained available data; a HUP alongside it means the worker
+-         * is gone with no complete frame pending — treat as EOF. */
+-        if (condition & (G_IO_HUP | G_IO_ERR))
+-            goto eof;
++        return G_SOURCE_REMOVE;
+     }
+-    return G_SOURCE_CONTINUE;
+ 
+-eof:
+-    if (!conv->done) {
+-        conv->done = TRUE;
+-        if (ch->client_conn != NULL && conv->started) {
++    /* complete */
++    if (conv->done)
++        return G_SOURCE_REMOVE;
++    conv->done = TRUE;
++    conv->prompt_outstanding = FALSE;
++    switch (task->result) {
++    case GNOME_AUTH_OK:
++        if (ch->client_conn != NULL)
++            emit_verifier_signal (ch, "VerificationComplete",
++                                  g_variant_new ("(s)", conv->service));
++        /* Load-bearing: Shell deactivates on logind Unlock. */
++        clear_pam_failures (ch->uid);
++        logind_unlock_session (ch->session_id);
++        conversation_cleanup (conv);
++        channel_close (ch);
++        break;
++    case GNOME_AUTH_UNAVAIL:
++        if (ch->client_conn != NULL) {
++            emit_verifier_signal (ch, "ServiceUnavailable",
++                                  g_variant_new ("(ss)", conv->service,
++                                                 task->message ? task->message
++                                                               : "service unavailable"));
++            emit_verifier_signal (ch, "ConversationStopped",
++                                  g_variant_new ("(s)", conv->service));
++        }
++        conversation_cleanup (conv);
++        break;
++    case GNOME_AUTH_CANCELLED:
++        if (ch->client_conn != NULL) {
++            if (conv->cancel_kind == CANCEL_DEADLINE ||
++                conv->cancel_kind == CANCEL_REPORT)
++                emit_verifier_signal (ch, "VerificationFailed",
++                                      g_variant_new ("(s)", conv->service));
++            emit_verifier_signal (ch, "ConversationStopped",
++                                  g_variant_new ("(s)", conv->service));
++        }
++        conversation_cleanup (conv);
++        break;
++    case GNOME_AUTH_FAIL:
++    default:
++        if (ch->client_conn != NULL) {
+             emit_verifier_signal (ch, "VerificationFailed",
+                                   g_variant_new ("(s)", conv->service));
+             emit_verifier_signal (ch, "ConversationStopped",
+                                   g_variant_new ("(s)", conv->service));
+         }
++        ch->failed_attempts++;
++        record_pam_failure (ch->uid);
++        {
++            gboolean close_channel = ch->failed_attempts >= MAX_FAILED_ATTEMPTS;
++            conversation_cleanup (conv);
++            if (close_channel)
++                channel_close (ch);
++        }
++        break;
+     }
+-    conversation_cleanup (conv);
+     return G_SOURCE_REMOVE;
+ }
+ 
+-static Conversation *
+-spawn_worker (Channel *ch, const char *wire_service,
+-              const char *pam_service)
++static void
++post_deliver_task (DeliverTask *task)
+ {
+-    int sv[2];
+-    if (socketpair (AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) < 0) {
+-        g_warning ("socketpair failed: %s", g_strerror (errno));
+-        return NULL;
+-    }
+-    pid_t daemon_pid = getpid (); /* captured pre-fork for the child check */
+-    pid_t pid = fork ();
+-    if (pid < 0) {
+-        g_warning ("fork failed: %s", g_strerror (errno));
+-        close (sv[0]);
+-        close (sv[1]);
+-        return NULL;
+-    }
+-    if (pid == 0) {
+-        /* Child: PAM worker. Reset SIGTERM/SIGINT to default (the
+-         * daemon's GLib unix-signal handlers are inherited across
+-         * fork and would otherwise be the disposition until exec),
+-         * then install PDEATHSIG and verify the parent is still the
+-         * daemon: if the daemon died between fork() and prctl(),
+-         * getppid() now names the reaper instead, and we must exit
+-         * before doing anything (the classic PDEATHSIG race). */
+-        /* Between fork and exec ONLY async-signal-safe calls: this
+-         * process is multi-threaded (Qt main + GLib + watcher), so a
+-         * libc allocating call (execl) can deadlock the child on a
+-         * malloc lock held by another thread at fork time. Use the
+-         * raw execve syscall with a stack argv and inherited environ;
+-         * SIGPIPE ignoring moved into the worker entry point. */
+-        signal (SIGTERM, SIG_DFL);
+-        signal (SIGINT, SIG_DFL);
+-        if (prctl (PR_SET_PDEATHSIG, SIGTERM) < 0)
+-            syscall (SYS_exit, 1);
+-        if (getppid () != daemon_pid)
+-            syscall (SYS_exit, 1);
+-        {
+-            int out_fd = sv[1];
+-            if (out_fd != WORKER_FD)
+-                dup2 (out_fd, WORKER_FD);
+-            if (sv[0] != WORKER_FD)
+-                close (sv[0]);
+-            if (out_fd != WORKER_FD)
+-                close (out_fd);
+-        }
+-#ifdef __GLIBC__
+-        closefrom (4); /* preserve stdio + WORKER_FD (3) */
+-#else
+-        for (int fd = 4; fd < 1024; fd++)
+-            close (fd);
+-#endif
+-        {
+-            char *wargv[] = { self_exe, "--gnome-worker",
+-                              (char *) wire_service, (char *) pam_service,
+-                              ch->username,
+-                              (ch->tty && ch->tty[0]) ? ch->tty : (char *) "-",
+-                              NULL };
+-            syscall (SYS_execve, self_exe, wargv, environ);
+-        }
+-        syscall (SYS_exit, 127);
++    if (glib_ctx == NULL) {
++        deliver_task_free (task);
++        return;
+     }
+-    close (sv[1]);
++    g_main_context_invoke_full (glib_ctx, G_PRIORITY_DEFAULT,
++                                deliver_task_cb, task, deliver_task_free);
++}
++
++void
++gnome_compat_deliver_prompt (guint64 token, const char *text, gboolean secret)
++{
++    DeliverTask *task = g_new0 (DeliverTask, 1);
++    task->token = token;
++    task->kind = 0;
++    task->text = g_strdup (text ? text : "");
++    task->flag = secret;
++    post_deliver_task (task);
++}
++
++void
++gnome_compat_deliver_info (guint64 token, const char *text, gboolean problem)
++{
++    DeliverTask *task = g_new0 (DeliverTask, 1);
++    task->token = token;
++    task->kind = 1;
++    task->text = g_strdup (text ? text : "");
++    task->flag = problem;
++    post_deliver_task (task);
++}
++
++void
++gnome_compat_deliver_complete (guint64 token, int result, const char *message)
++{
++    DeliverTask *task = g_new0 (DeliverTask, 1);
++    task->token = token;
++    task->kind = 2;
++    task->result = result;
++    task->message = g_strdup (message);
++    post_deliver_task (task);
++}
+ 
++/* Start one brokered conversation. The broker (Qt thread) owns the
++ * sddm-helper process from here on; this side only tracks state and
++ * the deadline. */
++static Conversation *
++start_auth_conversation (Channel *ch, const char *wire_service,
++                         const char *pam_service)
++{
+     Conversation *conv = g_new0 (Conversation, 1);
+     conv->channel = ch;
+     conv->service = g_strdup (wire_service);
+     conv->pam_service = g_strdup (pam_service);
+-    conv->pid = pid;
+-    conv->sock_fd = sv[0];
+-    conv->rxbuf = g_string_new (NULL);
++    conv->token = next_conv_token++;
+     g_hash_table_insert (ch->conversations, conv->service, conv);
+-    {
+-        GSource *src = g_unix_fd_source_new (conv->sock_fd, G_IO_IN);
+-#pragma GCC diagnostic push
+-#pragma GCC diagnostic ignored "-Wcast-function-type"
+-        g_source_set_callback (src, (GSourceFunc) conv_io_cb, conv, NULL);
+-#pragma GCC diagnostic pop
+-        conv->io_source = attach_source (src);
+-    }
+-    {
+-        GSource *src = g_child_watch_source_new (pid);
+-#pragma GCC diagnostic push
+-#pragma GCC diagnostic ignored "-Wcast-function-type"
+-        g_source_set_callback (src, (GSourceFunc) conv_child_watch, conv, NULL);
+-#pragma GCC diagnostic pop
+-        conv->child_watch = attach_source (src);
+-    }
++    g_hash_table_insert (conv_by_token, (gpointer) (guintptr) conv->token, conv);
+     {
+         GSource *src = g_timeout_source_new_seconds (
+             opt.conversation_timeout_sec > 0 ? opt.conversation_timeout_sec
+@@ -860,9 +857,18 @@ spawn_worker (Channel *ch, const char *wire_service,
+         g_source_set_callback (src, (GSourceFunc) conv_deadline_cb, conv, NULL);
+         conv->deadline_source = attach_source (src);
+     }
++    if (opt.auth.auth_create != NULL) {
++        opt.auth.auth_create (opt.auth.auth_data, conv->token, wire_service,
++                              pam_service, ch->username,
++                              ch->tty && ch->tty[0] ? ch->tty : "-");
++    } else {
++        gnome_compat_deliver_complete (conv->token, GNOME_AUTH_UNAVAIL,
++                                       "authentication backend unavailable");
++    }
+     return conv;
+ }
+ 
++
+ /* ------------------------------------------------------------------ */
+ /* Channel lifecycle                                                  */
+ 
+@@ -885,7 +891,11 @@ channel_close (Channel *ch)
+     GList *convs = g_hash_table_get_values (ch->conversations);
+     for (GList *l = convs; l != NULL; l = l->next) {
+         Conversation *conv = l->data;
+-        conv_kill_worker (conv);
++        if (!conv->done && conv->cancel_kind == CANCEL_NONE) {
++            conv->cancel_kind = CANCEL_USER;
++            if (opt.auth.auth_cancel != NULL)
++                opt.auth.auth_cancel (opt.auth.auth_data, conv->token);
++        }
+     }
+     g_list_free (convs);
+     /* conversation_cleanup removes each from the hash (destroy fn is
+@@ -1127,16 +1137,16 @@ verifier_method_call (GDBusConnection *conn, const char *sender,
+         GList *convs = g_hash_table_get_values (ch->conversations);
+         for (GList *l = convs; l != NULL; l = l->next) {
+             Conversation *conv = l->data;
+-            /* Mark done first: the worker's subsequent exit/EOF must
+-             * not emit a spurious VerificationFailed (GDM emits only
+-             * ConversationStopped on cancel). Cleanup below kills and
+-             * reaps the worker synchronously and removes the
+-             * conversation from the hash immediately. */
+-            if (ch->client_conn != NULL)
+-                emit_verifier_signal (ch, "ConversationStopped",
+-                                      g_variant_new ("(s)", conv->service));
+-            conv->done = TRUE;
+-            conversation_cleanup (conv);
++            if (!conv->done && conv->cancel_kind == CANCEL_NONE) {
++                conv->cancel_kind = CANCEL_USER;
++                if (opt.auth.auth_cancel != NULL)
++                    opt.auth.auth_cancel (opt.auth.auth_data, conv->token);
++                if (ch->client_conn != NULL)
++                    emit_verifier_signal (ch, "ConversationStopped",
++                                          g_variant_new ("(s)", conv->service));
++                conv->done = TRUE;
++                conversation_cleanup (conv);
++            }
+         }
+         g_list_free (convs);
+         g_dbus_method_invocation_return_value (invocation, NULL);
+@@ -1147,17 +1157,15 @@ verifier_method_call (GDBusConnection *conn, const char *sender,
+         const char *service, *answer;
+         g_variant_get (parameters, "(&s&s)", &service, &answer);
+         Conversation *conv = find_conversation (ch, service);
+-        if (conv == NULL || !conv->pending_answer || conv->sock_fd < 0) {
++        if (conv == NULL || !conv->prompt_outstanding ||
++            conv->cancel_kind != CANCEL_NONE) {
+             g_dbus_method_invocation_return_error (invocation,
+                 G_DBUS_ERROR, G_DBUS_ERROR_FAILED, "no pending question");
+             return;
+         }
+-        conv->pending_answer = FALSE;
+-        gsize alen = strlen (answer);
+-        char *copy = g_malloc (alen + 1);
+-        memcpy (copy, answer, alen + 1);
+-        frame_write (conv->sock_fd, FRAME_ANSWER, copy, alen);
+-        wipe_free (copy, alen + 1);
++        conv->prompt_outstanding = FALSE;
++        if (opt.auth.auth_answer != NULL)
++            opt.auth.auth_answer (opt.auth.auth_data, conv->token, answer);
+         g_dbus_method_invocation_return_value (invocation, NULL);
+         return;
+     }
+@@ -1219,7 +1227,7 @@ verifier_method_call (GDBusConnection *conn, const char *sender,
+                 "Could not create authentication helper process");
+             return;
+         }
+-        Conversation *conv = spawn_worker (ch, service, pam_service);
++        Conversation *conv = start_auth_conversation (ch, service, pam_service);
+         if (conv == NULL) {
+             g_dbus_method_invocation_return_error (invocation,
+                 G_DBUS_ERROR, G_DBUS_ERROR_SPAWN_FAILED,
+@@ -1265,13 +1273,15 @@ choice_method_call (GDBusConnection *conn, const char *sender,
+         const char *service, *choice;
+         g_variant_get (parameters, "(&s&s)", &service, &choice);
+         Conversation *conv = find_conversation (ch, service);
+-        if (conv == NULL || conv->sock_fd < 0) {
++        if (conv == NULL || !conv->prompt_outstanding ||
++            conv->cancel_kind != CANCEL_NONE) {
+             g_dbus_method_invocation_return_error (invocation,
+                 G_DBUS_ERROR, G_DBUS_ERROR_FAILED, "no pending question");
+             return;
+         }
+-        frame_write (conv->sock_fd, FRAME_ANSWER, choice, strlen (choice));
+-        conv->pending_answer = FALSE;
++        conv->prompt_outstanding = FALSE;
++        if (opt.auth.auth_answer != NULL)
++            opt.auth.auth_answer (opt.auth.auth_data, conv->token, choice);
+         g_dbus_method_invocation_return_value (invocation, NULL);
+         return;
+     }
+@@ -1295,13 +1305,15 @@ customjson_method_call (GDBusConnection *conn, const char *sender,
+         const char *service, *reply;
+         g_variant_get (parameters, "(&s&s)", &service, &reply);
+         Conversation *conv = find_conversation (ch, service);
+-        if (conv == NULL || conv->sock_fd < 0) {
++        if (conv == NULL || !conv->prompt_outstanding ||
++            conv->cancel_kind != CANCEL_NONE) {
+             g_dbus_method_invocation_return_error (invocation,
+                 G_DBUS_ERROR, G_DBUS_ERROR_FAILED, "no pending question");
+             return;
+         }
+-        frame_write (conv->sock_fd, FRAME_ANSWER, reply, strlen (reply));
+-        conv->pending_answer = FALSE;
++        conv->prompt_outstanding = FALSE;
++        if (opt.auth.auth_answer != NULL)
++            opt.auth.auth_answer (opt.auth.auth_data, conv->token, reply);
+         g_dbus_method_invocation_return_value (invocation, NULL);
+         return;
+     }
+@@ -1310,14 +1322,18 @@ customjson_method_call (GDBusConnection *conn, const char *sender,
+         g_variant_get (parameters, "(&s&s)", &service, &errmsg);
+         Conversation *conv = find_conversation (ch, service);
+         g_dbus_method_invocation_return_value (invocation, NULL);
+-        if (conv != NULL) {
+-            conv_kill_worker (conv);
++        if (conv != NULL && !conv->done && conv->cancel_kind == CANCEL_NONE) {
++            conv->cancel_kind = CANCEL_REPORT;
++            if (opt.auth.auth_cancel != NULL)
++                opt.auth.auth_cancel (opt.auth.auth_data, conv->token);
+             if (ch->client_conn != NULL) {
+                 emit_verifier_signal (ch, "VerificationFailed",
+                                       g_variant_new ("(s)", service));
+                 emit_verifier_signal (ch, "ConversationStopped",
+                                       g_variant_new ("(s)", service));
+             }
++            conv->done = TRUE;
++            conversation_cleanup (conv);
+         }
+         (void) errmsg;
+         return;
+@@ -1928,6 +1944,7 @@ apply_config (const GnomeCompatConfig *config)
+         opt.fail_window_sec = config->fail_window_sec;
+         opt.rate_window_sec = config->rate_window_sec;
+         opt.conversation_timeout_sec = config->conversation_timeout_sec;
++        opt.auth = config->auth;
+     }
+     if (opt.runtime_dir == NULL) {
+         const char *env = g_getenv ("COMPAT_RUNTIME_DIR");
+@@ -2007,6 +2024,7 @@ gnome_thread_main (gpointer data)
+                                          array_free_wrapper);
+     fail_by_uid = g_hash_table_new_full (NULL, NULL, NULL,
+                                          array_free_wrapper);
++    conv_by_token = g_hash_table_new_full (NULL, NULL, NULL, NULL);
+ 
+     glib_ctx = g_main_context_new ();
+     g_main_context_push_thread_default (glib_ctx);
+@@ -2039,6 +2057,10 @@ gnome_thread_main (gpointer data)
+         factory_reg_id = 0;
+         g_clear_object (&system_conn);
+     }
++    if (conv_by_token != NULL) {
++        g_hash_table_destroy (conv_by_token);
++        conv_by_token = NULL;
++    }
+     if (rate_by_uid != NULL) {
+         g_hash_table_destroy (rate_by_uid);
+         rate_by_uid = NULL;
+@@ -2049,9 +2071,12 @@ gnome_thread_main (gpointer data)
+     }
+     g_main_loop_unref (loop);
+     g_atomic_pointer_set (&main_loop, NULL);
+-    g_main_context_pop_thread_default (glib_ctx);
+-    g_main_context_unref (glib_ctx);
+-    glib_ctx = NULL;
++    {
++        GMainContext *ctx = glib_ctx;
++        glib_ctx = NULL; /* deliver_* posters drop work from here on */
++        g_main_context_pop_thread_default (ctx);
++        g_main_context_unref (ctx);
++    }
+     return NULL;
+ }
+ 
+diff --git a/src/daemon/gnome/gnome-compat.h b/src/daemon/gnome/gnome-compat.h
+index 1091fc7..47d9afd 100644
+--- a/src/daemon/gnome/gnome-compat.h
++++ b/src/daemon/gnome/gnome-compat.h
+@@ -9,13 +9,18 @@
+  * repository from the libgdm protocol specification and independently
+  * verified behavior — no GDM source code copied.
+  *
++ * Stage 4: PAM reauthentication runs in sddm-helper via the Auth
++ * framework (brokered by GnomeCompatBridge), not in a re-exec'd
++ * worker. Conversations are driven by the auth callbacks below.
++ *
+  * Thread ownership (hard rule): ALL GIO/GDBus objects and channel
+  * state are created, used and destroyed on the GLib thread spawned by
+  * gnome_compat_start(). The Qt main thread never touches them; it
+- * only calls start/stop and receives events through the bridge
+- * callback, which is invoked ON THE GLIB THREAD. Bridge callbacks
+- * must therefore be non-blocking and must not call back into this
+- * subsystem synchronously (use queued invocation to Qt objects).
++ * only calls start/stop, receives events through the bridge callback,
++ * and delivers auth results through gnome_compat_deliver_* (which
++ * post back to the GLib thread). Bridge callbacks are invoked ON THE
++ * GLIB THREAD and must be non-blocking and non-reentrant (queue to
++ * Qt objects).
+  */
+ #pragma once
+ 
+@@ -23,6 +28,30 @@
+ extern "C" {
+ #endif
+ 
++#include <glib.h>
++
++/* Result of a brokered authentication conversation. */
++enum {
++    GNOME_AUTH_OK = 0,
++    GNOME_AUTH_FAIL = 1,
++    GNOME_AUTH_UNAVAIL = 2,
++    GNOME_AUTH_CANCELLED = 3
++};
++
++/* Callbacks into the Qt broker (invoked on the GLib thread; the
++ * implementation must only queue work to the Qt thread). */
++typedef struct {
++    /* Start a reauthentication conversation in sddm-helper. */
++    void (*auth_create)(void *data, guint64 token, const char *wire_service,
++                        const char *pam_service, const char *username,
++                        const char *tty);
++    /* Cancel a conversation (user cancel, deadline, channel close). */
++    void (*auth_cancel)(void *data, guint64 token);
++    /* Deliver one prompt answer for the outstanding prompt. */
++    void (*auth_answer)(void *data, guint64 token, const char *answer);
++    void *auth_data;
++} GnomeAuthCallbacks;
++
+ typedef struct {
+     const char *runtime_dir;          /* NULL: COMPAT_RUNTIME_DIR env or default */
+     const char *pam_service_password; /* NULL: COMPAT_PAM_SERVICE_PASSWORD env or default */
+@@ -30,6 +59,7 @@ typedef struct {
+     int fail_window_sec;              /* 0: COMPAT_FAIL_WINDOW_SEC env or default */
+     int rate_window_sec;              /* 0: COMPAT_RATE_WINDOW_SEC env or default */
+     int conversation_timeout_sec;     /* 0: COMPAT_CONVERSATION_TIMEOUT_SEC env or default */
++    GnomeAuthCallbacks auth;          /* Stage 4 broker callbacks (all optional) */
+ } GnomeCompatConfig;
+ 
+ /* Events: "name-acquired", "name-lost", "channel-opened",
+@@ -48,14 +78,15 @@ GnomeCompat *gnome_compat_start(const GnomeCompatConfig *config,
+                                 GnomeCompatEventCb bridge_cb,
+                                 void *bridge_data);
+ 
+-/* Stop: quit the GLib loop, close all channels (killing workers),
++/* Stop: quit the GLib loop, close all channels (cancelling auths),
+  * join the thread. Idempotent; safe to call from the Qt main thread
+  * during daemon shutdown (aboutToQuit). */
+ void gnome_compat_stop(GnomeCompat *gc);
+ 
+-/* PAM worker entry point: sddm --gnome-worker <wire> <pam-service>
+- * <user> <tty|->, socketpair fd 3. See gnome-worker.c. */
+-int gnome_worker_main(int argc, char **argv);
++/* --- Broker -> subsystem delivery (any thread; posted to GLib) --- */
++void gnome_compat_deliver_prompt(guint64 token, const char *text, gboolean secret);
++void gnome_compat_deliver_info(guint64 token, const char *text, gboolean problem);
++void gnome_compat_deliver_complete(guint64 token, int result, const char *message);
+ 
+ #ifdef __cplusplus
+ }
+diff --git a/src/daemon/gnome/gnome-protocol.h b/src/daemon/gnome/gnome-protocol.h
+deleted file mode 100644
+index c8a4379..0000000
+--- a/src/daemon/gnome/gnome-protocol.h
++++ /dev/null
+@@ -1,185 +0,0 @@
+-#pragma once
+-/*
+- * Shared helpers for SDDM's embedded GNOME subsystem: daemon <-> worker framing and
+- * process-identity helpers. The framing protocol is private to this
+- * binary (socketpair between daemon and its forked PAM workers).
+- */
+-#include <glib.h>
+-#include <glib-unix.h>
+-#include <gio/gio.h>
+-#include <errno.h>
+-#include <fcntl.h>
+-#include <poll.h>
+-#include <signal.h>
+-#include <string.h>
+-#include <sys/socket.h>
+-#include <sys/syscall.h>
+-#include <sys/types.h>
+-#include <unistd.h>
+-
+-/* Worker -> daemon frame types */
+-#define FRAME_READY        'R' /* payload empty */
+-#define FRAME_PROMPT_OFF   'P' /* payload: prompt text */
+-#define FRAME_PROMPT_ON    'p' /* payload: prompt text */
+-#define FRAME_TEXT_INFO    'i' /* payload: info text */
+-#define FRAME_ERROR_MSG    'e' /* payload: error text */
+-#define FRAME_RESULT_OK    'K' /* payload empty */
+-#define FRAME_RESULT_FAIL  'F' /* payload empty */
+-#define FRAME_RESULT_UNAVAIL 'U' /* payload: message */
+-#define FRAME_CLOSE        'X' /* payload empty (worker exiting) */
+-
+-/* Daemon -> worker frame types */
+-#define FRAME_ANSWER       'A' /* payload: answer bytes (no NUL) */
+-#define FRAME_ACK          'k' /* payload empty */
+-#define FRAME_CANCEL       'C' /* payload empty */
+-
+-#define WORKER_FD 3
+-#define FRAME_TIMEOUT_MS 180000
+-
+-static inline int
+-write_all (int fd, const void *buf, gsize len)
+-{
+-    const char *p = buf;
+-    while (len > 0) {
+-        ssize_t n = write (fd, p, len);
+-        if (n < 0) {
+-            if (errno == EINTR)
+-                continue;
+-            return -1;
+-        }
+-        p += n;
+-        len -= (gsize) n;
+-    }
+-    return 0;
+-}
+-
+-static inline int
+-read_all_poll (int fd, void *buf, gsize len, int timeout_ms)
+-{
+-    char *p = buf;
+-    while (len > 0) {
+-        struct pollfd pfd = { .fd = fd, .events = POLLIN };
+-        int pr = poll (&pfd, 1, timeout_ms);
+-        if (pr < 0) {
+-            if (errno == EINTR)
+-                continue;
+-            return -1;
+-        }
+-        if (pr == 0)
+-            return -2; /* timeout */
+-        if (pfd.revents & (POLLHUP | POLLERR))
+-            return -1;
+-        ssize_t n = read (fd, p, len);
+-        if (n < 0) {
+-            if (errno == EINTR)
+-                continue;
+-            return -1;
+-        }
+-        if (n == 0)
+-            return -1;
+-        p += n;
+-        len -= (gsize) n;
+-    }
+-    return 0;
+-}
+-
+-/* Send one frame: [uint32 type][uint32 len][payload]. Native endian:
+- * the socketpair never leaves this machine/process family. */
+-static inline int
+-frame_write (int fd, char type, const char *payload, gsize len)
+-{
+-    guint32 hdr[2] = { (guint32) (unsigned char) type, (guint32) len };
+-    if (write_all (fd, hdr, sizeof hdr) < 0)
+-        return -1;
+-    if (len > 0 && write_all (fd, payload, len) < 0)
+-        return -1;
+-    return 0;
+-}
+-
+-/* Read one frame. On success returns 0 and sets *out_buf (malloc'd,
+- * always NUL-terminated for convenience; may contain no NULs in the
+- * payload itself for answers). Returns -1 on EOF/error, -2 timeout. */
+-static inline int
+-frame_read (int fd, char *type_out, char **out_buf, gsize *out_len,
+-            int timeout_ms)
+-{
+-    guint32 hdr[2];
+-    int rc = read_all_poll (fd, hdr, sizeof hdr, timeout_ms);
+-    if (rc != 0)
+-        return rc;
+-    gsize len = hdr[1];
+-    /* Sanity cap: PAM prompts/answers are small; 1 MiB is generous. */
+-    if (len > 1024 * 1024)
+-        return -1;
+-    char *buf = g_malloc (len + 1);
+-    rc = read_all_poll (fd, buf, len, timeout_ms);
+-    if (rc != 0) {
+-        g_free (buf);
+-        return rc;
+-    }
+-    buf[len] = '\0';
+-    *type_out = (char) (unsigned char) hdr[0];
+-    *out_buf = buf;
+-    *out_len = len;
+-    return 0;
+-}
+-
+-static inline void
+-wipe_free (void *p, gsize len)
+-{
+-    if (p != NULL) {
+-        explicit_bzero (p, len);
+-        g_free (p);
+-    }
+-}
+-
+-/* pidfd helpers (Linux 5.3+). Returns fd or -1. */
+-static inline int
+-compat_pidfd_open (pid_t pid)
+-{
+-#ifndef SYS_pidfd_open
+-#  define SYS_pidfd_open 434
+-#endif
+-    return (int) syscall (SYS_pidfd_open, pid, 0);
+-}
+-
+-/* Returns TRUE if process referred to by pidfd has exited. */
+-static inline gboolean
+-compat_pidfd_exited (int pidfd)
+-{
+-    struct pollfd pfd = { .fd = pidfd, .events = POLLIN };
+-    int pr;
+-    do {
+-        pr = poll (&pfd, 1, 0);
+-    } while (pr < 0 && errno == EINTR);
+-    return pr > 0 && (pfd.revents & POLLIN);
+-}
+-
+-/* Start time (field 22 of /proc/<pid>/stat), 0 on error. Distinguishes
+- * pid reuse: same pid, different starttime => different process. */
+-static inline guint64
+-compat_proc_starttime (pid_t pid)
+-{
+-    char path[64];
+-    snprintf (path, sizeof path, "/proc/%d/stat", (int) pid);
+-    char *content = NULL;
+-    if (!g_file_get_contents (path, &content, NULL, NULL))
+-        return 0;
+-    /* comm is in parens and may contain spaces: parse after last ')'. */
+-    char *rp = strrchr (content, ')');
+-    if (rp == NULL) {
+-        g_free (content);
+-        return 0;
+-    }
+-    /* Tokens after ')' start at field 3 (state). starttime is field 22,
+-     * i.e. token index 22-3 = 19. */
+-    char *save = NULL;
+-    char *tok = strtok_r (rp + 1, " ", &save);
+-    guint64 val = 0;
+-    for (int idx = 0; tok != NULL && idx < 19; idx++)
+-        tok = strtok_r (NULL, " ", &save);
+-    if (tok != NULL)
+-        val = g_ascii_strtoull (tok, NULL, 10);
+-    g_free (content);
+-    return val;
+-}
+diff --git a/src/daemon/gnome/gnome-worker.c b/src/daemon/gnome/gnome-worker.c
+deleted file mode 100644
+index e95bd3e..0000000
+--- a/src/daemon/gnome/gnome-worker.c
++++ /dev/null
+@@ -1,246 +0,0 @@
+-/*
+- * PAM worker for sddm-gnome-compat.
+- *
+- * One short-lived child process per authentication conversation,
+- * fork+exec'd by the daemon with a socketpair on fd 3. It performs a
+- * single PAM reauthentication transaction (never a login session) and
+- * relays conversation prompts to the daemon over that socketpair.
+- *
+- *   sddm --gnome-worker <wire-service> <pam-service> <username> <tty|->
+- *
+- * Worker -> daemon frames are defined in compat.h. The worker never
+- * talks to GNOME Shell, logind, or the system bus directly, and never
+- * logs prompt answers.
+- */
+-#define _GNU_SOURCE
+-#include "gnome-protocol.h"
+-
+-#include <security/pam_appl.h>
+-#include <stdlib.h>
+-
+-static int worker_fd = WORKER_FD;
+-
+-static int
+-send_frame (char type, const char *payload)
+-{
+-    return frame_write (worker_fd, type, payload, payload ? strlen (payload) : 0);
+-}
+-
+-/* Read one daemon frame with the standard timeout. */
+-static int
+-recv_frame (char *type, char **buf, gsize *len)
+-{
+-    return frame_read (worker_fd, type, buf, len, FRAME_TIMEOUT_MS);
+-}
+-
+-/* PAM conversation function: relay each prompt to the daemon and wait
+- * for the answer. All local copies of answers are wiped after use. */
+-static int
+-worker_conv (int num_msg, const struct pam_message **msg,
+-             struct pam_response **resp, void *appdata_ptr)
+-{
+-    (void) appdata_ptr;
+-    if (num_msg <= 0 || num_msg > PAM_MAX_NUM_MSG)
+-        return PAM_CONV_ERR;
+-
+-    struct pam_response *responses =
+-        g_new0 (struct pam_response, num_msg);
+-
+-    for (int i = 0; i < num_msg; i++) {
+-        const struct pam_message *m = msg[i];
+-        responses[i].resp_retcode = 0;
+-        responses[i].resp = NULL;
+-
+-        bool is_prompt = (m->msg_style == PAM_PROMPT_ECHO_OFF ||
+-                          m->msg_style == PAM_PROMPT_ECHO_ON);
+-        bool is_info = (m->msg_style == PAM_TEXT_INFO);
+-        bool is_error = (m->msg_style == PAM_ERROR_MSG);
+-
+-        if (!is_prompt && !is_info && !is_error)
+-            goto fail;
+-
+-        char ftype = is_prompt
+-            ? (m->msg_style == PAM_PROMPT_ECHO_OFF ? FRAME_PROMPT_OFF
+-                                                   : FRAME_PROMPT_ON)
+-            : (is_info ? FRAME_TEXT_INFO : FRAME_ERROR_MSG);
+-        const char *text = m->msg ? m->msg : "";
+-
+-        if (send_frame (ftype, text) < 0)
+-            goto fail;
+-
+-        char rtype = 0;
+-        char *rbuf = NULL;
+-        gsize rlen = 0;
+-        if (recv_frame (&rtype, &rbuf, &rlen) != 0) {
+-            wipe_free (rbuf, rlen);
+-            goto fail;
+-        }
+-
+-        if (is_prompt) {
+-            if (rtype != FRAME_ANSWER) {
+-                wipe_free (rbuf, rlen);
+-                goto fail;
+-            }
+-            /* Hand ownership to libpam (it frees responses). */
+-            char *copy = g_malloc (rlen + 1);
+-            memcpy (copy, rbuf, rlen);
+-            copy[rlen] = '\0';
+-            responses[i].resp = copy;
+-            wipe_free (rbuf, rlen);
+-        } else {
+-            if (rtype != FRAME_ACK) {
+-                wipe_free (rbuf, rlen);
+-                goto fail;
+-            }
+-            wipe_free (rbuf, rlen);
+-        }
+-    }
+-
+-    *resp = responses;
+-    return PAM_SUCCESS;
+-
+-fail:
+-    for (int i = 0; i < num_msg; i++) {
+-        if (responses[i].resp != NULL) {
+-            explicit_bzero (responses[i].resp, strlen (responses[i].resp));
+-            free (responses[i].resp);
+-            responses[i].resp = NULL;
+-        }
+-    }
+-    g_free (responses);
+-    return PAM_CONV_ERR;
+-}
+-
+-#ifdef COMPAT_TESTING
+-/*
+- * Host-test mode: only compiled with TESTING=1, and refuses to run as
+- * root (the production daemon always runs as root, so this path can
+- * never be taken in production). Env COMPAT_TEST_PAM_MODE:
+- *   permit      - prompt once, accept any answer
+- *   deny        - prompt once, always fail
+- *   unavailable - report the PAM service unavailable immediately
+- * Real PAM behaviour is tested in the VM (see tests/). This exists so
+- * the D-Bus protocol can be tested on a developer host without
+- * touching /etc/pam.d (Fedora libpam ignores PAM_CONF_DIR).
+- */
+-static int
+-worker_main_test (const char *mode)
+-{
+-    if (geteuid () == 0) {
+-        g_printerr ("compat-test: refusing test mode as root\n");
+-        return 2;
+-    }
+-    if (g_strcmp0 (mode, "unavailable") == 0) {
+-        send_frame (FRAME_RESULT_UNAVAIL, "test service unavailable");
+-        return 1;
+-    }
+-    if (send_frame (FRAME_READY, NULL) < 0)
+-        return 1;
+-    if (send_frame (FRAME_PROMPT_OFF, "Password: ") < 0)
+-        return 1;
+-    char rtype = 0;
+-    char *rbuf = NULL;
+-    gsize rlen = 0;
+-    if (recv_frame (&rtype, &rbuf, &rlen) != 0 || rtype != FRAME_ANSWER) {
+-        wipe_free (rbuf, rlen);
+-        return 1;
+-    }
+-    wipe_free (rbuf, rlen);
+-    if (g_strcmp0 (mode, "permit") == 0) {
+-        send_frame (FRAME_RESULT_OK, NULL);
+-        return 0;
+-    }
+-    send_frame (FRAME_RESULT_FAIL, NULL);
+-    return 1;
+-}
+-#endif
+-
+-int
+-gnome_worker_main (int argc, char **argv)
+-{
+-    /* argv: --gnome-worker <wire-service> <pam-service> <username> <tty|-> */
+-    signal (SIGPIPE, SIG_IGN);
+-    g_debug ("gnome-worker pid=%d starting", (int) getpid ());
+-    if (argc < 6) {
+-        g_printerr ("worker: bad arguments\n");
+-        return 2;
+-    }
+-    const char *wire_service = argv[2];
+-    const char *pam_service = argv[3];
+-    const char *username = argv[4];
+-    const char *tty = argv[5];
+-
+-#ifdef COMPAT_TESTING
+-    const char *test_mode = g_getenv ("COMPAT_TEST_PAM_MODE");
+-    if (test_mode != NULL && geteuid () != 0)
+-        return worker_main_test (test_mode);
+-#endif
+-
+-    struct pam_conv conv = { .conv = worker_conv, .appdata_ptr = NULL };
+-    pam_handle_t *pamh = NULL;
+-
+-    int rc = pam_start (pam_service, username, &conv, &pamh);
+-    if (rc != PAM_SUCCESS) {
+-        char ftype = (rc == PAM_MODULE_UNKNOWN || rc == PAM_SERVICE_ERR)
+-            ? FRAME_RESULT_UNAVAIL : FRAME_RESULT_FAIL;
+-        send_frame (ftype, "pam_start failed");
+-        if (pamh != NULL)
+-            pam_end (pamh, rc);
+-        return 1;
+-    }
+-
+-    if (tty != NULL && tty[0] != '\0' && g_strcmp0 (tty, "-") != 0)
+-        pam_set_item (pamh, PAM_TTY, tty);
+-
+-    if (send_frame (FRAME_READY, NULL) < 0) {
+-        pam_end (pamh, PAM_CONV_ERR);
+-        return 1;
+-    }
+-
+-    gboolean password_required =
+-        (g_strcmp0 (wire_service, "gdm-password") == 0);
+-    int auth_flags = password_required ? PAM_DISALLOW_NULL_AUTHTOK : 0;
+-
+-    rc = pam_authenticate (pamh, auth_flags);
+-    if (rc != PAM_SUCCESS) {
+-        char ftype = FRAME_RESULT_FAIL;
+-#ifdef PAM_AUTHINFO_UNAVAIL
+-        if (rc == PAM_AUTHINFO_UNAVAIL)
+-            ftype = FRAME_RESULT_UNAVAIL;
+-#endif
+-#ifdef PAM_MODULE_UNKNOWN
+-        if (rc == PAM_MODULE_UNKNOWN)
+-            ftype = FRAME_RESULT_UNAVAIL;
+-#endif
+-        send_frame (ftype, "authentication failed");
+-        pam_end (pamh, rc);
+-        return 1;
+-    }
+-
+-    /* Account check, with GDM's reauthentication semantics (verified
+-     * against gdm-session-worker.c in RESEARCH.md §11/§22): a forced
+-     * password change is attempted when required, then the result is
+-     * overridden to success for reauthentication. */
+-    rc = pam_acct_mgmt (pamh, auth_flags);
+-    if (rc == PAM_NEW_AUTHTOK_REQD) {
+-        int rc_ch = pam_chauthtok (pamh, PAM_CHANGE_EXPIRED_AUTHTOK);
+-        (void) rc_ch; /* reauth override below, mirroring GDM */
+-    }
+-    /* Reauthentication override: the user already proved identity at
+-     * login; acct/chauthtok outcomes must not lock them out here. */
+-    rc = PAM_SUCCESS;
+-
+-    /* Refresh credentials (krb5 etc.) without establishing a session.
+-     * Mirrors GDM's accredit step for reauth (PAM_REINITIALIZE_CRED),
+-     * with the same success override on failure. */
+-    int rc_cred = pam_setcred (pamh, PAM_REINITIALIZE_CRED);
+-    (void) rc_cred;
+-
+-    if (send_frame (FRAME_RESULT_OK, NULL) < 0) {
+-        pam_end (pamh, PAM_CONV_ERR);
+-        return 1;
+-    }
+-
+-    pam_end (pamh, PAM_SUCCESS);
+-    return 0;
+-}
+diff --git a/src/helper/Backend.cpp b/src/helper/Backend.cpp
+index 5a1dd60..c159de4 100644
+--- a/src/helper/Backend.cpp
++++ b/src/helper/Backend.cpp
+@@ -58,6 +58,11 @@ namespace SDDM {
+         m_greeter = on;
+     }
+ 
++    void Backend::setReauthentication(bool on, const QString &service) {
++        m_reauthentication = on;
++        m_pamService = service;
++    }
++
+     bool Backend::openSession() {
+         QProcessEnvironment env = m_app->session()->processEnvironment();
+         struct passwd *pw;
+diff --git a/src/helper/Backend.h b/src/helper/Backend.h
+index 915d09c..6c72dce 100644
+--- a/src/helper/Backend.h
++++ b/src/helper/Backend.h
+@@ -38,6 +38,7 @@ namespace SDDM {
+         void setAutologin(bool on = true);
+         void setDisplayServer(bool on = true);
+         void setGreeter(bool on = true);
++        virtual void setReauthentication(bool on = true, const QString &service = QString());
+ 
+     public slots:
+         virtual bool start(const QString &user = QString()) = 0;
+@@ -53,6 +54,8 @@ namespace SDDM {
+         bool m_autologin { false };
+         bool m_displayServer = false;
+         bool m_greeter { false };
++        bool m_reauthentication { false };
++        QString m_pamService { };
+     };
+ }
+ 
+diff --git a/src/helper/HelperApp.cpp b/src/helper/HelperApp.cpp
+index 744a4ef..9c6a5ef 100644
+--- a/src/helper/HelperApp.cpp
++++ b/src/helper/HelperApp.cpp
+@@ -124,12 +124,35 @@ namespace SDDM {
+             m_backend->setGreeter(true);
+         }
+ 
++        if ((pos = args.indexOf(QStringLiteral("--reauth"))) >= 0) {
++            m_reauth = true;
++        }
++
++        if ((pos = args.indexOf(QStringLiteral("--pam-service"))) >= 0) {
++            if (pos >= args.length() - 1) {
++                qCritical() << "This application is not supposed to be executed manually";
++                QCoreApplication::exit(Auth::HELPER_OTHER_ERROR);
++                return;
++            }
++            m_pamService = args[pos + 1];
++        }
++
++        if (m_reauth && !m_session->path().isEmpty()) {
++            // Defense in depth: reauth must never start a session.
++            qCritical() << "reauth mode must not start a session";
++            QCoreApplication::exit(Auth::HELPER_OTHER_ERROR);
++            return;
++        }
++
+         if (server.isEmpty() || m_id <= 0) {
+             qCritical() << "This application is not supposed to be executed manually";
+             QCoreApplication::exit(Auth::HELPER_OTHER_ERROR);
+             return;
+         }
+ 
++        if (m_reauth)
++            m_backend->setReauthentication(true, m_pamService);
++
+         connect(m_socket, &QLocalSocket::connected, this, &HelperApp::doAuth);
+         connect(m_session, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this, &HelperApp::sessionFinished);
+         m_socket->connectToServer(server, QIODevice::ReadWrite | QIODevice::Unbuffered);
+@@ -145,11 +168,14 @@ namespace SDDM {
+         if (!m_backend->start(m_user)) {
+             authenticated(QString());
+ 
+-            // write failed login to btmp
+-            const QProcessEnvironment env = m_session->processEnvironment();
+-            const QString displayId = env.value(QStringLiteral("DISPLAY"));
+-            const QString vt = env.value(QStringLiteral("XDG_VTNR"));
+-            utmpLogin(vt, displayId, m_user, 0, false);
++            // write failed login to btmp (not for reauthentication:
++            // lock-screen failures are not login failures)
++            if (!m_reauth) {
++                const QProcessEnvironment env = m_session->processEnvironment();
++                const QString displayId = env.value(QStringLiteral("DISPLAY"));
++                const QString vt = env.value(QStringLiteral("XDG_VTNR"));
++                utmpLogin(vt, displayId, m_user, 0, false);
++            }
+ 
+             QCoreApplication::exit(Auth::HELPER_AUTH_ERROR);
+             return;
+@@ -159,11 +185,14 @@ namespace SDDM {
+         if (!m_backend->authenticate()) {
+             authenticated(QString());
+ 
+-            // write failed login to btmp
+-            const QProcessEnvironment env = m_session->processEnvironment();
+-            const QString displayId = env.value(QStringLiteral("DISPLAY"));
+-            const QString vt = env.value(QStringLiteral("XDG_VTNR"));
+-            utmpLogin(vt, displayId, m_user, 0, false);
++            // write failed login to btmp (not for reauthentication:
++            // lock-screen failures are not login failures)
++            if (!m_reauth) {
++                const QProcessEnvironment env = m_session->processEnvironment();
++                const QString displayId = env.value(QStringLiteral("DISPLAY"));
++                const QString vt = env.value(QStringLiteral("XDG_VTNR"));
++                utmpLogin(vt, displayId, m_user, 0, false);
++            }
+ 
+             QCoreApplication::exit(Auth::HELPER_AUTH_ERROR);
+             return;
+diff --git a/src/helper/HelperApp.h b/src/helper/HelperApp.h
+index 9874ab8..0eae046 100644
+--- a/src/helper/HelperApp.h
++++ b/src/helper/HelperApp.h
+@@ -62,6 +62,8 @@ namespace SDDM {
+         UserSession *m_session { nullptr };
+         QLocalSocket *m_socket { nullptr };
+         QString m_user { };
++        bool m_reauth { false };
++        QString m_pamService { };
+         // TODO: get rid of this in a nice clean way along the way with moving to user session X server
+         QByteArray m_cookie { };
+ 
+diff --git a/src/helper/backend/PamBackend.cpp b/src/helper/backend/PamBackend.cpp
+index 8ffa24a..b83e142 100644
+--- a/src/helper/backend/PamBackend.cpp
++++ b/src/helper/backend/PamBackend.cpp
+@@ -217,9 +217,23 @@ namespace SDDM {
+     bool PamBackend::start(const QString &user) {
+         bool result;
+ 
++#ifdef COMPAT_TESTING
++        // Fake backend for the integrated protocol suite only
++        // (mirrors the standalone worker's test modes). Never
++        // compiled into production builds.
++        if (m_reauthentication && qgetenv("COMPAT_TEST_PAM_MODE") != nullptr) {
++            m_fakeActive = true;
++            m_fakeUser = user;
++            return true;
++        }
++#endif
++
+         QString service = QStringLiteral("sddm");
+ 
+-        if (user == QStringLiteral("sddm") && m_greeter)
++        if (m_reauthentication)
++            service = m_pamService.isEmpty() ? QStringLiteral("sddm-gnome-unlock-password")
++                                             : m_pamService;
++        else if (user == QStringLiteral("sddm") && m_greeter)
+             service = QStringLiteral("sddm-greeter");
+         else if (m_autologin)
+             service = QStringLiteral("sddm-autologin");
+@@ -232,6 +246,43 @@ namespace SDDM {
+     }
+ 
+     bool PamBackend::authenticate() {
++#ifdef COMPAT_TESTING
++        if (m_fakeActive) {
++            const QString mode = QString::fromUtf8(qgetenv("COMPAT_TEST_PAM_MODE"));
++            if (mode == QLatin1String("unavailable")) {
++                m_app->error(QStringLiteral("test service unavailable"), Auth::ERROR_INTERNAL);
++                return false;
++            }
++            struct pam_message msgInst { PAM_PROMPT_ECHO_OFF, "Password: " };
++            const struct pam_message *msgs[1] = { &msgInst };
++            struct pam_response *resp = nullptr;
++            if (converse(1, msgs, &resp) != PAM_SUCCESS) {
++                free(resp);
++                return false;
++            }
++            if (resp) {
++                free(resp[0].resp);
++                free(resp);
++            }
++            if (mode == QLatin1String("permit"))
++                return true;
++            m_app->error(QStringLiteral("authentication failure"), Auth::ERROR_AUTHENTICATION);
++            return false;
++        }
++#endif
++        if (m_reauthentication) {
++            // GNOME reauthentication (Stage 4): password required,
++            // acct override with forced-change attempt, credential
++            // reinitialization — exactly the standalone worker's
++            // semantics, no session/credentials establishment.
++            if (!m_pam->authenticate(PAM_DISALLOW_NULL_AUTHTOK)) {
++                m_app->error(m_pam->errorString(), Auth::ERROR_AUTHENTICATION);
++                return false;
++            }
++            (void) m_pam->acctMgmtReauth();
++            (void) m_pam->setCred(PAM_REINITIALIZE_CRED);
++            return true;
++        }
+         if (!m_pam->authenticate()) {
+             m_app->error(m_pam->errorString(), Auth::ERROR_AUTHENTICATION);
+             return false;
+@@ -290,6 +341,8 @@ namespace SDDM {
+     }
+ 
+     QString PamBackend::userName() {
++        if (m_fakeActive)
++            return m_fakeUser;
+         return QString::fromLocal8Bit((const char*) m_pam->getItem(PAM_USER));
+     }
+ 
+diff --git a/src/helper/backend/PamBackend.h b/src/helper/backend/PamBackend.h
+index 4aba328..201cfc2 100644
+--- a/src/helper/backend/PamBackend.h
++++ b/src/helper/backend/PamBackend.h
+@@ -73,6 +73,8 @@ namespace SDDM {
+     private:
+         PamData *m_data { nullptr };
+         PamHandle *m_pam { nullptr };
++        bool m_fakeActive { false };   // COMPAT_TESTING fake backend (see PamBackend.cpp)
++        QString m_fakeUser { };
+     };
+ }
+ 
+diff --git a/src/helper/backend/PamHandle.cpp b/src/helper/backend/PamHandle.cpp
+index e8e1d41..e8fbbbb 100644
+--- a/src/helper/backend/PamHandle.cpp
++++ b/src/helper/backend/PamHandle.cpp
+@@ -82,6 +82,18 @@ namespace SDDM {
+         return true;
+     }
+ 
++    bool PamHandle::acctMgmtReauth() {
++        m_result = pam_acct_mgmt(m_handle, PAM_DISALLOW_NULL_AUTHTOK | m_silent);
++        if (m_result == PAM_NEW_AUTHTOK_REQD) {
++            // Attempt the forced change; result intentionally ignored
++            // (reauth override, mirroring GDM/worker semantics).
++            (void) chAuthTok(PAM_CHANGE_EXPIRED_AUTHTOK);
++        } else if (m_result != PAM_SUCCESS) {
++            qWarning() << "[PAM] acctMgmt (reauth override):" << pam_strerror(m_handle, m_result);
++        }
++        return true;
++    }
++
+     bool PamHandle::authenticate(int flags) {
+         qDebug() << "[PAM] Authenticating...";
+         m_result = pam_authenticate(m_handle, flags | m_silent);
+diff --git a/src/helper/backend/PamHandle.h b/src/helper/backend/PamHandle.h
+index 330b78e..22add4c 100644
+--- a/src/helper/backend/PamHandle.h
++++ b/src/helper/backend/PamHandle.h
+@@ -121,6 +121,15 @@ namespace SDDM {
+         */
+         bool acctMgmt(int flags = 0);
+ 
++        /**
++         * Reauthentication account check: like acctMgmt, but the
++         * result is always overridden to success (the user already
++         * proved identity at login). A forced password change is
++         * still attempted when PAM_NEW_AUTHTOK_REQD, mirroring GDM
++         * reauthentication semantics. Always returns true.
++         */
++        bool acctMgmtReauth();
++
+         /**
+         * pam_chauthtok - updating authentication tokens
+         *

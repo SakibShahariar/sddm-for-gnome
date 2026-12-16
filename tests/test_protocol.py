@@ -386,10 +386,20 @@ def main():
                  None)
         check("ConversationStopped after Cancel",
               pc2.wait_signal("ConversationStopped"))
-        time.sleep(0.3)
-        check("no worker leaked after Cancel",
-              child_pids(h.daemon.pid) == [],
-              f"children={child_pids(h.daemon.pid)}")
+        if INTEGRATED:
+            # Helper termination is async (SIGTERM handler defers
+            # while blocked in a synchronous socket read; bounded by
+            # Auth::stopAsync's 5 s kill). Conversation is already
+            # detached GLib-side; poll for process exit up to 6.5 s.
+            ok_leak = pump_until(lambda: child_pids(h.daemon.pid) == [],
+                                 timeout=6.5)
+            check("no worker leaked after Cancel (integrated grace)",
+                  ok_leak, f"children={child_pids(h.daemon.pid)}")
+        else:
+            time.sleep(0.3)
+            check("no worker leaked after Cancel",
+                  child_pids(h.daemon.pid) == [],
+                  f"children={child_pids(h.daemon.pid)}")
         # Channel must still be usable after cancel.
         since2 = len(pc2.signals)
         pc2.call(None, SESSION_PATH, VERIFIER,
@@ -401,10 +411,17 @@ def main():
 
         # Disconnect mid-conversation cleans up the worker.
         pconn2.close_sync(None)
-        time.sleep(0.5)
-        check("no worker leaked after client disconnect",
-              child_pids(h.daemon.pid) == [],
-              f"children={child_pids(h.daemon.pid)}")
+        if INTEGRATED:
+            ok_leak = pump_until(lambda: child_pids(h.daemon.pid) == [],
+                                 timeout=6.5)
+            check("no worker leaked after client disconnect "
+                  "(integrated grace)", ok_leak,
+                  f"children={child_pids(h.daemon.pid)}")
+        else:
+            time.sleep(0.5)
+            check("no worker leaked after client disconnect",
+                  child_pids(h.daemon.pid) == [],
+                  f"children={child_pids(h.daemon.pid)}")
 
         # CreateTransientDisplay via fake SDDM.
         h.clear_log()

@@ -55,6 +55,8 @@ Patch105:       sddm-0.21.0-qt6greeter.patch
 
 ## fork patches (Stage 3: embedded GNOME compat subsystem)
 Patch1000:      1000-gnome-compat-channels.patch
+## fork patches (Stage 4: PAM reauth via sddm-helper/Auth broker)
+Patch1001:      1001-helper-reauth.patch
 
 # Shamelessly stolen from gdm
 Source10:       sddm.pam
