@@ -9,3 +9,7 @@
 # local test artifacts
 *.qcow2
 *.log
+
+# Stage 1 fork build artifacts (generated)
+fork/work/
+fork/out/
