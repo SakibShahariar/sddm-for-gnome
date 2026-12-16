@@ -16,6 +16,15 @@ A calm, wallpaper-led login experience with a restrained translucent authenticat
 - Below the card: power off, restart, and suspend.
 - Bottom corners: distribution/session identity and accessibility menu.
 
+
+## Material 3 Expressive direction
+
+![Material 3 Expressive Matugen greeter concept](m3-expressive-matugen-login.svg)
+
+A second, deliberately more expressive layout direction explores oversized time typography, sculptural surfaces, bolder rounded actions, and a more vivid palette. Its purple, pink, and blue colors are illustrative; production colors must come from Matugen semantic roles rather than fixed values.
+
+The expressive layout is a sibling option, not a replacement for the GTK/HIG-inspired direction. Both should share the same palette contract, authentication backend, accessibility expectations, and separation of login, session, and power actions. Expressive geometry and decorative treatment must never reduce keyboard clarity, focus visibility, contrast, or control discoverability.
+
 ## Matugen contract
 
 Matugen supplies semantic color roles; it does not choose geometry or layout. The theme should consume generated roles such as:
