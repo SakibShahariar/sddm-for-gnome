@@ -764,3 +764,491 @@ and must stay roll-backable to GDM at all times):
    no-experiment constraint.
 5. QtDBus `QDBusServer` maturity for Option A (only relevant if the
    in-SDDM route is chosen later).
+
+---
+
+## Phase 2 — Compatibility Architecture Validation (2026-12-16, addendum)
+
+Scope for this phase: validation only. No implementation was written, no
+branch/PR was created (work stays on `main`), and no display-manager/PAM/
+SELinux/systemd configuration was changed. The runtime observations cited
+from the test host pre-date this phase's no-experiment constraint and are
+passive (journal/busctl/file timestamps from the Phase 1 boot); no new
+authentication or session-switching experiments were performed.
+Conclusions are tagged **[VERIFIED]** (direct source or runtime evidence),
+**[LIKELY]** (strong inference from verified code), or **[UNVERIFIED]**
+(open question). Where Phase 1 left a question unresolved, this section
+supersedes it and says so.
+
+### 11. GDM reauthentication — complete sequence [VERIFIED source]
+
+Repository state for this phase: same clones/commits as §3, plus
+`gnome-51` branches of gnome-shell (`80f884e`) and gdm (`879cfb0`)
+fetched read-only and diff-checked for the lock/reauth logic; divergences
+from `main` are flagged where found.
+
+#### 11.1 Sequence for unlocking an existing user session
+
+1. **Shell decides to authenticate.** `UnlockDialog` constructs a libgdm
+   `Gdm.Client` (`js/ui/unlockDialog.js`, gnome-51 line 620) and enables
+   the `UserVerifierChoiceList`/`UserVerifierCustomJSON` extensions on it.
+   `ShellUserVerifier` (`js/gdm/userVerifier.js:349–389`) asks the client
+   for a verifier: because a username is known and the prompt is
+   `UNLOCK_ONLY` (reauth-only), it calls
+   `open_reauthentication_channel(username)` — *not* the system-bus
+   verifier. (The system-bus fallback `get_user_verifier()` is taken only
+   when there is no username and `reauthOnly` is false, i.e. greeter
+   login, `userVerifier.js:359–376`.)
+2. **libgdm → Manager.** `GdmClient.open_reauthentication_channel` calls
+   `org.gnome.DisplayManager.Manager.OpenReauthenticationChannel(username)`
+   on the system bus and, on reply, connects a new GDBusConnection to the
+   returned address string and creates a `UserVerifier` proxy at
+   `/org/gnome/DisplayManager/Session` (`libgdm/gdm-client.c:37,392–469`;
+   extensions are then enabled on that proxy, `:380–390,825–832`).
+3. **GDM validates the caller** (`daemon/gdm-manager.c`,
+   `gdm_manager_handle_open_reauthentication_channel:1239–1321`):
+   `get_display_and_details_for_bus_sender` (`:576–705`) resolves, all from
+   **kernel-verified credentials** (system-bus `GetConnectionCredentials`):
+   sender pid (`gdm_dbus_get_pid_for_name`), sender uid, logind session id
+   for that pid (via the pid's cgroup → session scope; **main-branch
+   hardening not in gnome-51:** if the pid is in a systemd *user service*
+   rather than a session scope — the comment at `:619–623` names
+   gnome-shell explicitly — it falls back to the GDM-managed display
+   session for that uid so an unmanaged session on another VT cannot
+   hijack reauth; gnome-51 instead uses `gdm_find_display_session(pid, uid)`,
+   FETCH_HEAD `gdm-manager.c:472+` **[VERIFIED divergence]**), whether the
+   session is a login (greeter) session (`is_login_session`, logind
+   session class), the logind session's uid, and it **aborts unless
+   caller uid == session uid** (`:660–662`). No resolved
+   session/pid/uid → `AccessDenied("No session available")` (`:1263–1270`),
+   which Shell treats as fatal in reauth-only mode (no fallback).
+4. **Channel routing — two paths:**
+   - *Existing user-session worker* (session running and its cgroup not
+     frozen, `:1291–1298`): GDM records `session-id-of-caller`, calls
+     `gdm_session_start_reauthentication(session, pid, uid)`
+     (`gdm-session.c:3401–3426`), which D-Bus-calls
+     `StartReauthentication(pid, uid, session_id)` on the *login worker's*
+     `org.gnome.DisplayManager.SessionWorker` proxy. That long-lived
+     worker process (spawned at login, see §11.2) creates a reauth-mode
+     `GdmSession` inside itself, returns its private-server address, and
+     the daemon's `on_reauthentication_started_cb` (`gdm-session.c:1067–1097`)
+     emits `reauthentication-started(pid, address)`; the manager then
+     completes the held `OpenReauthenticationChannel` invocation with that
+     address (`gdm-manager.c:2295–2312`, keyed by caller pid in
+     `open_reauthentication_requests`).
+   - *Temporary channel* (session frozen, §12, `:1300,1310–1319`):
+     `open_temporary_reauthentication_channel` creates a fresh reauth-mode
+     `GdmSession` **in the daemon** (allowed_user = caller uid, caller
+     pid/session-id stored as qdata, `:1134–1211`) and returns its private
+     address immediately.
+   - Login-screen callers may only reauth for running sessions on a
+     compatible display (seat/locality check `are_sessions_compatible`,
+     `:1213–1236`, `:1284–1308`) — greeter semantics the compat service
+     does not need (it has no GNOME greeter).
+5. **Private-bus connection checks.** Every `GdmSession` (login, reauth in
+   daemon, or reauth in worker) runs two private GDBusServers created by
+   `gdm_dbus_setup_private_server` (`gdm-dbus-util.c:76–114`): directory
+   mode `0711`, socket chmod `0666`, random GUID/address — i.e. the
+   *address* (returned only to the validated caller) plus handshake-time
+   credential checks are the security boundary, not filesystem perms.
+   - Outside (client) server: `allow_user_function` (`gdm-session.c:2108–2134`)
+     accepts only connections whose peer uid == `allowed_user`; others are
+     rejected (`CLIENT_REJECTED`). On accept, `handle_connection_from_outside`
+     (`:2033–2068`) exports `UserVerifier` (and `Greeter` only in login
+     mode) and emits `CLIENT_CONNECTED` with peer credentials/pid.
+   - Worker server: `allow_worker_function` (`:1189–1210`) accepts peer uid
+     0 (root workers) or `allowed_user`; the subsequent `Hello` registration
+     (`register_worker`, `:1228–1342`) additionally requires the connection
+     to be in the tracked pending list and binds it to the conversation
+     whose `worker_pid` matches the peer pid.
+   - Transient-channel bookkeeping keyed by caller pid
+     (`gdm-manager.c:1036–1082`): a rejected client whose pid is not the
+     channel owner (and not even in the same logind session) is ignored;
+     otherwise the transient session is closed. Disconnect/cancel likewise
+     close it.
+6. **Verification conversation.** Shell's `AuthServices._startService`
+   (`js/gdm/authServices.js:449–473`) calls
+   `BeginVerificationForUser(service_name, username)` (or
+   `BeginVerification` without a user) on the private-bus verifier, for
+   each enabled mechanism in parallel. Daemon-side
+   (`gdm_session_handle_client_begin_verification_for_user`,
+   `gdm-session.c:1680–1696` → `begin_verification_conversation:1484–1516`):
+   service allowlist first — name must start with `gdm-`, contain no `/`,
+   and not be a daemon-only service (`gdm-autologin`,
+   `gdm-direct-login`(?), launch-environment; list at
+   `gdm-session.c:1454–1482` **[VERIFIED prefix+denylist mechanism]**) —
+   then a worker job is spawned (`gdm_session_start_conversation` →
+   `GdmSessionWorkerJob`): `execve(LIBEXECDIR/gdm-session-worker)` with
+   argv[0] as a human-readable job title `gdm-session-worker [pam/<svc>]`,
+   env `GDM_SESSION_DBUS_ADDRESS=<worker-server address>` and
+   `GDM_SESSION_FOR_REAUTH=1` for reauth jobs, `PR_SET_PDEATHSIG=SIGTERM`
+   in the child (`gdm-session-worker-job.c:224–294`, esp. `:236–240,269–279`;
+   child setup `:120–135`). The worker connects to the daemon's worker
+   server, sends `Hello`, and only then does the daemon emit
+   `ConversationStarted(service)` to the client and call
+   `setup_for_user/service+username` on the worker
+   (`register_worker`, `gdm-session.c:1320–1338`).
+   **Username association [VERIFIED]**: the username string from
+   `BeginVerificationForUser` is stored (`starting_username`, `:1692`) and
+   passed to `gdm_session_setup_for_user` (`:2703–2723`); *no check that
+   its uid equals `allowed_user` exists in the inspected handlers* (main
+   branch). The binding that actually occurs is indirect: channel access
+   is uid-gated (§11.1.5) and the channel was created for that uid's
+   session (§11.1.3). A deliberate compat hardening ( §14, T1) is to add
+   the missing uid==username check.
+7. **PAM relay.** Worker state machine: `setup → authenticate → authorize`
+   (`gdm-session-worker.c:2897–2922`). `pam_authenticate` with
+   `PAM_DISALLOW_NULL_AUTHTOK` when a password is required (`:1409–1414`);
+   error mapping collapses unknown-user to auth-error (`:1448–1456`).
+   The PAM conversation callback blocks in synchronous WorkerManager
+   D-Bus calls to the daemon (`gdm_session_worker_ask_for_secret` →
+   `SecretInfoQuery` sync call, `:493–520`; info/problem likewise,
+   choice-list/CustomJSON only if the PAM module requests those
+   extensions). Daemon handlers (`gdm-session.c:877–947`) stash the
+   worker invocation as the conversation's `pending_invocation` and
+   re-emit it as a `UserVerifier` **signal** (`SecretInfoQuery`/
+   `InfoQuery`/`ChoiceQuery`/`Request`) to the client without completing
+   the worker call. Shell shows the prompt; its answer returns via
+   `UserVerifier.AnswerQuery` → `gdm_session_answer_query`
+   (`gdm-session.c:3277–3292`) completing the held worker invocation with
+   the answer string. `pam_acct_mgmt` follows (`:1492`); for reauth
+   sessions the authorization result is then forced to success
+   (`:1512–1514`) because the user is already logged in. **No**
+   `pam_open_session`/`pam_setcred` session establishment happens in
+   reauth mode (`pam_open_session` at `:2453` belongs to the login flow).
+8. **Completion / failure signalling.**
+   - Success: worker reaches AUTHORIZED → daemon emits
+     `VerificationComplete(service)` to the client (Shell deactivates the
+     shield itself) *and*, for the existing-session path, the hosting
+     worker emits `Reauthenticated(service, caller_pid)` to the daemon
+     (`gdm-session-worker.c:3204–3220` → `gdm-session.c:1099–1108`
+     `worker_on_reauthenticated`), upon which the manager calls
+     `switch_to_compatible_user_session` (`gdm-manager.c:714–768`):
+     activate the user session's VT via logind and call logind
+     `UnlockSession(session_id)` (`session_unlock`, `:321–351`). For the
+     temporary/frozen path the manager's
+     `on_reauthentication_verification_complete` (`:1102–1126`) does the
+     equivalent (`session_unlock` for unmanaged sessions, VT-switch for
+     frozen managed ones) and closes the transient session.
+   - Failure: worker errors are mapped to
+     `VerificationFailed(service)` / `ServiceUnavailable(service,msg)`
+     signals (e.g. `PAM_AUTHINFO_UNAVAIL`/`PAM_MODULE_UNKNOWN` →
+     service-unavailable at `gdm-session-worker.c:1416–1433`; Shell marks
+     the mechanism unavailable and continues with others,
+     `authServices.js:459–465`); `ConversationStopped` follows; Shell's
+     failed-attempt counter/allowed-failures logic decides retry vs reset
+     (`authServices.js:400–417`). `Cancel` (no args) stops all
+     conversations for the client (`gdm_session_cancel` →
+     `CANCELLED` signal chain) and kills workers via `SIGTERM`
+     (`gdm-session-worker-job.c:352–375` area).
+
+#### 11.2 Minimum GDM-compatible functionality for unlocking
+
+| Surface | Needed for unlock? | Evidence |
+|---|---|---|
+| `Manager.Version` ≥ 3.5.91 | **Yes — gate** | `loginManager.js:38–54` |
+| `Manager.RegisterSession/RegisterDisplay` | No-op OK (Shell tolerates failure) | `loginManager.js:56–92`; handlers `gdm-manager.c:838–932` |
+| `Manager.OpenReauthenticationChannel` + private GDBusServer + credential checks | **Yes** | §11.1.2–5 |
+| `UserVerifier` methods+signals ( password mechanism ) | **Yes** | §11.1.6–8; XML `gdm-session.xml` |
+| `UserVerifier.EnableExtensions` accepting ChoiceList/CustomJSON names | **Yes (accept-and-ignore OK)** — libgdm calls it whenever Shell enabled extensions; failure to *export* those optional interfaces is tolerated at proxy creation (`gdm-client.c:825–864`) but the EnableExtensions call itself must not error the verifier creation path **[LIKELY]** | `gdm-session.c:1629–1660` |
+| PAM worker per conversation (auth+acct, no session) | **Yes** | §11.1.7 |
+| ChoiceList / CustomJSON mechanisms | No (only for SSSD/enterprise PAM modules that request them; password/fingerprint prompts use SecretInfoQuery) | `gdm-session.c:786–875` returns `NOT_SUPPORTED` if client didn't enable them |
+| Smartcard mechanism | Optional (Shell degrades to ServiceUnavailable) | `authServicesLegacy.js:38–43` |
+| `Manager.OpenSession`, `Greeter` interface, system-bus verifier | No — greeter-login only; unlock uses the private channel | `userVerifier.js:349–389` |
+| `LocalDisplayFactory.CreateTransientDisplay` | No for lock/unlock; **yes for switch-user menu parity** | `gdm-common.c:337–367` |
+
+**Independent implementation without copying substantial GDM code
+[LIKELY]:** the wire protocol is fully specified by the interface XMLs
+(`gdm-manager.xml`, `gdm-session.xml`, `gdm-session-worker.xml` — the
+latter is *internal* GDM worker↔daemon and need not be reproduced; a
+compat daemon can relay PAM prompts over a private socketpair to its
+workers instead). The irreducible reimplementation is: sender→session
+resolution (§11.1.3), private-server lifecycle + credential checks
+(§11.1.5), conversation state machine with pending-query relay
+(§11.1.7), and the PAM worker core (~150 lines of `pam_start/
+authenticate/acct_mgmt` + conversation callback). That is a clean-room
+implementation against published interface XMLs (functional spec), not a
+port of GDM's session/display management. Licensing note: GDM/SDDM/Shell
+are GPL-2.0; shipping the compat daemon under GPL-2.0 (as this repo does)
+avoids any copy-vs-reimplement legal question for the interface
+definitions. **[LIKELY]** effort unchanged from §10 for the MVP.
+
+### 12. Session freezing and locking [VERIFIED source]
+
+**Answer in one line: normal screen lock involves no freezing by Shell,
+GDM, or logind. Freezing exists only for sleep transitions and homed
+locks, and is neither necessary nor sufficient for basic locking.**
+
+#### 12.1 Who freezes, and when
+
+- **Sleep:** `systemd-sleep` (`src/sleep/sleep.c:630–690` in systemd main)
+  freezes `user.slice` (`SPECIAL_USER_SLICE`, `src/basic/special.h:119`)
+  before *every* sleep operation and thaws after, via the
+  `UnitFreezer` helper (`src/shared/bus-unit-util.c:3304–3386`, calling
+  `org.freedesktop.systemd1.Manager.FreezeUnit/ThawUnit`, implemented by
+  `Unit.Freeze/Thaw` in `src/core/dbus-unit.c:1105+` behind polkit
+  manage-units + SELinux unit-access checks). Opt-out:
+  `SYSTEMD_SLEEP_FREEZE_USER_SESSIONS=0`. Merged in systemd PR #30612
+  (Mar 2024, v256) **[VERIFIED source + PR record]**.
+- **Homed lock:** `systemd-homed` (`src/home/homework.c:1901–2004`)
+  freezes `user-<uid>.slice` before suspending the user's LUKS volume on
+  home-lock and thaws after successful unlock-resume, via the same
+  UnitFreezer helper. Opt-out: `SYSTEMD_HOME_LOCK_FREEZE_SESSION=0`.
+  Rationale (commit message): prevent a half-frozen session (compositor
+  alive, home-touching threads hung in dm-crypt) from killing apps.
+- **Normal GNOME lock: nobody freezes anything.** Grep-verified absence
+  of any Freeze/FreezeUnit call in gnome-shell (JS+C), GDM daemon/common/
+  libgdm, and gnome-session. Shell *cannot* be frozen while locked — it
+  hosts the unlock dialog and must answer PAM prompts. Logind's
+  `SetLockedHint` (`logind-session-dbus.c:334–364`, `logind-session.c:1254–1268`)
+  only records a boolean hint; logind does not freeze on lock/unlock
+  signals (`session_send_lock`, `logind-session-dbus.c:893–928`, emits
+  signals only).
+
+#### 12.2 Why GDM checks `is_frozen` at all
+
+`gdm_session_is_frozen` (`gdm-session.c:3356–3385`) reads
+`cgroup.events` of the session leader's cgroup. It is true exactly in the
+two cases above (sleep freeze of `user.slice`, homed freeze of
+`user-<uid>.slice` — the session cgroup is a descendant of both). In
+those states the long-lived session worker cannot run, so
+`OpenReauthenticationChannel` falls back to a **temporary channel in the
+daemon** (§11.1.4). It is a routing concern for reauth, not a locking
+mechanism. **[VERIFIED source]**
+
+#### 12.3 Does SDDM's lifecycle differ here?
+
+No. Sleep/homed freezing acts on `user.slice`/`user-<uid>.slice`
+regardless of which DM launched the session; SDDM-launched GNOME sessions
+are frozen/thawed by systemd-sleep/homed identically. SDDM itself neither
+freezes nor thaws (no FreezeUnit calls in its tree — grep-verified in
+Phase 1; not re-checked exhaustively in Phase 2 **[LIKELY]**).
+
+#### 12.4 Necessity judgement
+
+- **Basic locking (this project's goal): freezing is not necessary and
+  must not be applied to the session** (it would freeze the unlock UI).
+  The authenticator barrier is mutter's modal grab + Shell's locked
+  session mode + PAM reauth. **[VERIFIED by code path necessity]**
+- **Security/power behaviour:** freezing matters for (a) sleep
+  consistency (already handled by systemd-sleep for every DM), and
+  (b) homed "secure lock" (LUKS key eviction), where GDM/homed freeze the
+  whole user slice so no session process can touch the suspended home.
+  A future GNOME "secure lock" design (GDM shield in a separate session)
+  is documented only as research notes (pad.gnome.org "Secure Lock"
+  research, 2024) — **[UNVERIFIED as shipped behaviour]**; no such
+  freezing exists in the inspected gnome-51/main code.
+- **Compat implication:** design workers to live in the *system* cgroup
+  (daemon children), never in `user.slice`, and always use the
+  temporary-channel style. Then sleep/homed freezes cannot strand the
+  authenticator, and no freeze/thaw logic is needed in the MVP.
+  Controlling VT switching is likewise unaffected: a locked session's
+  processes keep running (media, downloads) by design; switching to a
+  tty requires a fresh tty password login — freeze would not change that
+  either. **[VERIFIED reasoning from code paths above]**
+
+### 13. SDDM integration opportunities [VERIFIED source]
+
+Reusable as-is (no SDDM patch needed for lock MVP):
+
+- **`Seat.SwitchToGreeter`** (`DisplayManager.cpp:151–153` →
+  `SeatManager::switchToGreeter`, `SeatManager.cpp:149–174`): finds the
+  existing `sddm-greeter` logind session via `ListSessions` and
+  `Activate()`s it, else creates a new greeter display. This is the exact
+  primitive compat's `CreateTransientDisplay` should call for switch-user.
+  (SDDM's `Seat.SwitchToUser`/`SwitchToGuest`/`Lock` D-Bus methods are
+  TODO stubs, `DisplayManager.cpp:155–165` — compat must not depend on
+  them; `SwitchToGreeter` suffices.)
+- **logind session discovery patterns** for sender validation:
+  `Display::startAuth` reuse scan (`Display.cpp:413–430`, logind
+  `ListSessions` + per-session `Service()`/`State()`), greeter-session
+  activation scan (`SeatManager.cpp:155–169`), tty-in-use check
+  (`Display.cpp:60–88`). Compat can query logind directly the same way;
+  no SDDM-internal state needs exposing.
+- **PAM helper pattern** as the template for compat workers:
+  `PamBackend::start` service selection (`PamBackend.cpp:217–232`),
+  `authenticate` = `pam_authenticate`+`pam_acct_mgmt` (`:234–244`),
+  conversation relay to the (here: daemon) front-end
+  (`PamBackend::converse`, `:298+`; `HelperApp::request`,
+  `HelperApp.cpp:214–227`), root helper that `setuid`s only for session
+  exec (`UserSession.cpp:341–342`) and closes the PAM session on exit
+  (`HelperApp.cpp:284–292`). The *protocol* (greeter socket messages) is
+  not reusable for the D-Bus verifier, but the process/privilege shape is
+  the right template. **[LIKELY]**
+- **Session/VT lifecycle parity** (no action needed):
+  env construction incl. `XDG_SESSION_CLASS=user`, `XDG_SESSION_TYPE`
+  from the `.desktop` file, `XDG_VTNR` (`Display.cpp:447–463`);
+  `pam_systemd` session creation identical to GDM's; greeter stop 5 s
+  after session start (`Display.cpp:562–567`); helper-finish →
+  `Display::stop` → seat VT jump/new greeter (`Display.cpp:306–329,541–549`,
+  `Seat.cpp:113–133`); multi-display reuse with logind
+  `UnlockSession`+`ActivateSession` (`Display.cpp:492–495`).
+- **Wayland greeter launching** (`Greeter.cpp:231–236` auth with
+  display-server command; `WaylandDisplayServer`, config
+  `Wayland.CompositorCommand` default `weston --shell=kiosk`): untouched
+  by compat; the compat daemon must simply not assume the greeter is
+  GNOME-based.
+
+Not reusable / not to duplicate: SDDM's greeter socket protocol and QML
+auth UI (compat talks to Shell, not the greeter); SDDM's AccountsService
+absence (compat needs logind + `getpwnam` only); SDDM's `Session.Lock`
+TODO stubs (compat must not call them — they are no-ops).
+
+### 14. Security threat model for `sddm-gnome-compat`
+
+**Assets:** locked sessions' confidentiality/integrity; user passwords &
+PAM tokens in transit; integrity of logind `LockedHint`/unlock signalling;
+availability of the unlock path itself.
+**Actors:** (A1) physical attacker at the locked screen; (A2) malicious
+process running as another local user; (A3) malicious process running as
+the *same* user inside the session; (A4) malicious/compromised session
+client claiming another user's channel (subset of A2/A3); (A5) network
+attacker — out of scope (no network surface by design).
+**Trust boundaries:** system bus (name ownership), private reauth bus
+(socket + GUID + credential checks), daemon↔worker socketpair, worker↔PAM.
+
+| # | Threat | Mitigation (design) | GDM precedent |
+|---|---|---|---|
+| T1 | Cross-user unlock attempt: call `OpenReauthenticationChannel(victim)` or `BeginVerificationForUser(victim)` | Kernel credentials only: peer uid (system bus `GetConnectionCredentials`) must equal `getpwnam(username).uid`; sender pid's logind session (by cgroup via `GetSessionByPID`) must be that user's graphical session; **also bind `BeginVerificationForUser` username uid == channel uid** (stricter than GDM, which does not check this in inspected handlers — prevents faillock probing of other accounts) **[VERIFIED GDM gap, main branch]** | uid==session-uid check `gdm-manager.c:660–662`; uid-only private-bus auth `gdm-session.c:2108–2134` |
+| T2 | Same-uid process races the real Shell to the private bus / learns channel address | Address returned only on the validated caller's invocation reply; socket dir `0711` + random socket name + GUID (mirror `gdm_dbus_setup_private_server`, `gdm-dbus-util.c:76–114`); accept **first connection only**, and require peer **pid == pid captured at channel creation** (stricter than GDM's uid-only outside auth — deliberate) **[design]**; reject+close channel on mismatched pid (cf. manager rejected-client logic `gdm-manager.c:1036–1074`) | uid-only accept **[VERIFIED]**; pid binding is compat hardening **[LIKELY necessary]** |
+| T3 | Fake lock prompt harvesting the password | Signals only emitted on the validated channel connection; worker prompts originate from PAM itself; daemon never logs answers | Same model in GDM |
+| T4 | Service-name manipulation (`BeginVerification("../../etc/shadow")`-style, daemon-only services) | Fixed allowlist map from wire names (`gdm-password`, `gdm-fingerprint`) to compat-owned PAM services; reject `/`, unknown, and daemon-only names — mirror `is_client_allowed_service` (`gdm-session.c:1461–1482`) **[VERIFIED]** | Same |
+| T5 | Password guessing / faillock abuse against own account via stolen channel | PAM stack's own `pam_faillock`/`pam_faildelay` (Fedora `password-auth`); daemon caps failed verifications per channel (e.g. close after N or Shell's allowed-failures), worker wall-clock timeouts, channel idle timeout; Shell client-side counters are *not* trusted | GDM relies on PAM + Shell counters **[VERIFIED]** |
+| T6 | Worker compromise / PAM module crash | Fork per conversation, no listening sockets in worker, `PR_SET_PDEATHSIG` (mirror `gdm-session-worker-job.c` child setup), kill on cancel/disconnect, daemon survives worker death (conversation → `VerificationFailed`), rlimits (`RLIMIT_NPROC`/`CORE=0`) | GDM job model **[VERIFIED]** |
+| T7 | Daemon crash while a session is locked → permanent lockout | `Restart=on-failure`; workers independent of daemon state after fork except relay (crash mid-conversation fails that attempt, screen stays locked, tty rescue documented); no in-memory-only unlock state | Same class as GDM crash **[VERIFIED behaviour class]** |
+| T8 | PID/session reuse races (validate → connect gap) | Capture `pidfd` for sender pid at validation; re-verify at private-bus accept via peer credentials (kernel pid at connect time) and re-check the logind session id is still owned by uid; bind channel struct to captured {pidfd, uid, logind session id, username} and re-check on every method | GDM keys transient sessions by caller pid (`gdm-manager.c:1175–1177,1259–1261`) **[VERIFIED]** |
+| T9 | Unauthorized unlock *signalling* (forcing logind Unlock without auth) | Daemon calls logind `UnlockSession(captured_id)` **only** after `VerificationComplete` from its own PAM worker; never expose a general unlock method; channel is single-use (close after success) | GDM `session_unlock` only from reauth completion paths **[VERIFIED]** |
+| T10 | DoS: channel/worker/socket exhaustion by local users | Per-uid + global caps on channels and workers; rate limit `OpenReauthenticationChannel`; stale-socket cleanup at startup; workers time-boxed | GDM bounds by session existence; compat adds explicit caps **[design]** |
+| T11 | SELinux confinement bypass / socket labelling | Run daemon+workers in existing `xdm_t` (Fedora: `sddm`/`sddm-helper` already run there and successfully do PAM **[VERIFIED host]**, so PAM/shadow/logind access is proven in-domain); ship file contexts for binary (`xdm_exec_t`) and `/run/sddm-gnome-compat/**`; workers are fork+exec of same binary (no new transition). Confined-user spins still need VM testing **[UNVERIFIED]** | GDM workers run `xdm_t` on Fedora **[LIKELY from packaging]** |
+| T12 | Token leakage via logs/core dumps | Never log answers/prompts beyond service+result; `explicit_bzero` answer/response buffers after use; worker `RLIMIT_CORE=0`; daemon `Dumpable=0`, `ProtectControlGroups` etc. in unit (noting PAM needs `CAP_DAC_OVERRIDE` etc. — bounding set must be tested, not guessed) | GDM worker discipline **[LIKELY]** |
+
+**Privilege posture:** daemon and workers run as root (unavoidable for
+`pam_unix` shadow access and for owning the system-bus name under
+`gdm.conf`-style policy; privilege *separation* is achieved by the
+fork-per-conversation worker that never talks to Shell directly, exactly
+as GDM and `sddm-helper` do). No new setuid binaries. The service exposes
+**no** general authentication API: the only PAM transactions it will ever
+start are reauth verifications bound to {validated sender pid/uid,
+captured logind session, channel uid == PAM username}, for unlocking that
+one session. **[design requirement]**
+
+### 15. Runtime verification plan (design only — not executed in this phase)
+
+All tests in a Fedora VM (snapshot before/after each DM switch), first
+establishing a **GDM golden baseline** on the identical install, then
+SDDM, then SDDM+compat. Artifacts per test: `journalctl -b -u display-manager
+-u sddm-gnome-compat -u gdm --user -u gsd-media-keys`, `busctl` introspection
+dumps, `loginctl show-session <id> -p LockedHint -p State -p Type`,
+`ausearch -m avc` (SELinux), VM console screenshots. A D-Bus monitor trace
+(`busctl monitor`) of the GDM unlock flow is captured once as the golden
+reference for protocol comparison. **[plan]**
+
+| # | Test | Key assertions (compat must match GDM unless noted) |
+|---|---|---|
+| 1 | Boot → SDDM greeter → login | Custom QML theme unchanged; GNOME Wayland session; oo7/keyring unlocked; **no** "Screen Lock disabled" notification; `lock-warning-shown` absent |
+| 2 | `Super+L` under SDDM+compat | Screen locks (shield shown); `org.gnome.ScreenSaver.GetActive` true; `LockedHint=true`; journal shows no ServiceUnknown/lock errors |
+| 3 | Correct password unlock | Desktop restored; `LockedHint=false`; logind `Unlock` broadcast observed; clipboard contents cleared by lock |
+| 4 | Incorrect password ×3, then correct | Failures counted by PAM (`pam_faillock` state consistent with GDM baseline); no unlock; correct password still works afterwards |
+| 5 | Idle auto-lock | With `lock-delay` set: blank → lock after delay; wake requires auth |
+| 6 | Suspend → resume | Never unlocked-and-live at resume: shield present after resume, correct password required; `PrepareForSleep` handling matches baseline (incl. `user.slice` freeze/thaw not stranding compat workers) |
+| 7 | Multiple users | Second user logs in on new VT (greeter `SwitchToGreeter` path); both sessions listed in logind; each locks/unlocks independently; cross-user `OpenReauthenticationChannel` denied (log evidence) |
+| 8 | User switching | From session menu *and* from unlock dialog ("Switch User…"): greeter appears, first session locked/not terminated; back-switch unlocks via reauth |
+| 9 | VT switching while locked | Ctrl+Alt+F3 tty login works; locked desktop not reachable unlocked; switching back shows shield; external locker attempts (`swaylock` etc.) documented as unsupported-by-mutter (expected) |
+| 10 | Logout/termination | Logout from locked/unlocked; session targets cleaned; greeter restarts; channels for dead sessions closed (no stale sockets/workers in `ps`) |
+| 11 | Repeated cycles | 20× lock/unlock loop: no leaked workers/sockets/fds (daemon `systemctl show` + `ls /run/sddm-gnome-compat`), no journal errors |
+| 12 | Service restart/failure | `systemctl restart sddm-gnome-compat` while unlocked (transparent), while locked (documented rescue: unlock still possible after restart **or** tty recovery per §14 T7 — expected behaviour must be *defined and verified*, not assumed), `kill -9` a worker mid-prompt (clean failure, retry works), name-conflict boot with `gdm.service` also enabled (compat refuses cleanly) |
+
+Negative security tests (subset of §14, VM only): other-uid
+`OpenReauthenticationChannel` denial; same-uid non-shell process racing
+the private bus (pid binding); `BeginVerificationForUser` with another
+username (denied by compat binding); bogus service names
+(`../../etc/passwd`, `gdm-autologin`) denied; channel spam rate-limit;
+worker `kill -9` mid-conversation.
+
+### 16. Architecture decision (A vs B vs C)
+
+- **A. Extend SDDM directly** (daemon claims `org.gnome.DisplayManager`,
+  verifier+PAM broker in daemon/helper). Best long-term cohesion and zero
+  new SELinux contexts on Fedora, and reuses SDDM's session map for
+  validation. Costs: QtDBus private-server (`QDBusServer`) maturity is
+  **[UNVERIFIED]**; blocking PAM must be isolated into helper/worker
+  processes anyway (so the "in-daemon" saving is mostly packaging);
+  GNOME-specific code in a KDE-governed upstream; Fedora carries a fork
+  delta on every SDDM update. Maintainability: medium-high once upstreamed,
+  high until then.
+- **B. Separate `sddm-gnome-compat` service only.** Costs: one more root
+  daemon + Fedora SELinux packaging. Benefits: GDBusServer/codegen exactly
+  match libgdm's expectations (§11); fully additive/rollback-safe;
+  testable in isolation; useful with any DM; zero risk to SDDM's greeter/
+  session code paths. Security posture is *equivalent* to A if the same
+  worker discipline is used (privilege lives in the worker either way).
+- **C. Small SDDM patch + separate service.** The only SDDM-side items
+  that could plausibly help are: (i) implementing `Seat.SwitchToUser`
+  (unnecessary — `SwitchToGreeter` already serves switch-user via the
+  compat factory call), (ii) exposing SDDM's display↔logind-session map
+  (unnecessary — compat queries logind directly, §13), (iii) claiming the
+  D-Bus name in-daemon and proxying to the service (adds a hop and a
+  failure mode for no security gain). Every candidate patch duplicates
+  what logind already answers. **C's patch component is therefore
+  **[LIKELY]** unnecessary complexity**; revisit only if Phase-2 runtime
+  tests (§15) reveal a validation need logind cannot satisfy.
+
+**Recommendation: B** (separate service only), with A as the explicit
+long-term upstreaming path once B is proven. This matches the Phase 1
+recommendation, now with the reauth/freeze evidence filled in.
+
+### 17. Final recommended architecture (summary)
+
+`sddm-gnome-compat` (C/GLib, root, `Type=dbus`, `Conflicts=gdm.service`):
+
+1. System bus: owns `org.gnome.DisplayManager` (own policy file, root-only
+   ownership, narrow default-allow list §14). `Manager` object:
+   `Version="3.6.0"`, `RegisterSession/RegisterDisplay` no-op-success,
+   `OpenReauthenticationChannel` (sender validation per §14 T1/T8 →
+   always-temporary private `GDBusServer` in `/run/sddm-gnome-compat/`
+   (0711 dir, socket 0666, random GUID — mirroring
+   `gdm_dbus_setup_private_server`), first-connection + pid/uid binding),
+   `OpenSession` → `AccessDenied` stub.
+2. Private bus: `UserVerifier` at `/org/gnome/DisplayManager/Session`
+   (password mechanism MVP; fingerprint phase 2), service allowlist +
+   username-uid binding, conversations in forked PAM workers over a
+   socketpair (prompts relayed as signals, answers via held
+   `AnswerQuery`), `pam_authenticate`+`pam_acct_mgmt` only.
+3. On `VerificationComplete`: emit signal to client, call logind
+   `UnlockSession(captured_session_id)` (root caller), close channel,
+   reap worker. On cancel/disconnect/failure-limit: `VerificationFailed`/
+   `ConversationStopped`, close channel, reap worker.
+4. `LocalDisplayFactory.CreateTransientDisplay`: validate sender, call
+   SDDM `Seat.SwitchToGreeter`, return dummy object path.
+5. No freezing logic; workers are system-cgroup children (freeze-safe
+   per §12). No changes to SDDM, Shell, gnome-session, logind, or PAM
+   stacks beyond *adding* compat-owned PAM service files.
+6. Fedora packaging: spec + unit + D-Bus policy + PAM files +
+   SELinux file contexts (`xdm_exec_t` for binaries, runtime dir labels),
+   `Conflicts=gdm.service` in unit, config for enabled mechanisms.
+
+### 18. Remaining uncertainties (updated)
+
+- **Resolved in Phase 2:** who freezes sessions (§12: `systemd-sleep`
+  and `systemd-homed` only; normal lock never freezes), complete GDM
+  reauth sequence (§11), minimum interface set (§11.2), SDDM reuse points
+  (§13).
+- **[UNVERIFIED]** Exact logind `Session.State` values while locked and
+  `GetSessionByPID` behaviour for shell pids under `user@` services —
+  to be captured in the §15 VM baseline (GDM) before finalising sender
+  validation rules; main-branch GDM already contains a fallback for the
+  "shell not in session scope" case (`gdm-manager.c:618–632`) which compat
+  should mirror, while gnome-51 uses `gdm_find_display_session` instead.
+- **[UNVERIFIED]** Whether any Shell unlock-adjacent flow (Settings
+  reauthentication via polkit, smartcard insertion, fingerprint
+  pre-emptive input) ever touches system-bus verifier/`OpenSession` from
+  a user session — source says no for unlock; confirm with the golden
+  D-Bus trace in §15 test 1–3.
+- **[UNVERIFIED]** Physical `Super+L` observation on the current host
+  under SDDM (still not performed; source + passive runtime evidence
+  remain conclusive, §2).
+- **[UNVERIFIED]** Qt `QDBusServer` suitability (only affects a future
+  Option A), confined-user SELinux behaviour, and fingerprint PAM prompt
+  quirks with `pam_fprintd` under a root worker.
+- **[UNVERIFIED]** Upstream appetite (SDDM/GNOME/systemd) for any of this;
+  the separate-daemon design deliberately minimises that dependency.
