@@ -1,0 +1,21 @@
+[Unit]
+Description=SDDM/GNOME Compatibility Service (org.gnome.DisplayManager)
+Documentation=file:///usr/share/doc/sddm-for-gnome/RESEARCH.md
+After=dbus.service systemd-logind.service
+Conflicts=gdm.service
+
+[Service]
+Type=dbus
+BusName=org.gnome.DisplayManager
+ExecStart=/usr/libexec/sddm-gnome-compat
+Restart=on-failure
+RestartSec=2
+# The daemon and its PAM workers run as root (pam_unix needs shadow
+# access); privilege separation is by fork-per-conversation workers.
+# Runtime sockets live in /run/sddm-gnome-compat (RuntimeDirectoryMode
+# must stay traversable-but-not-listable for the owning user).
+RuntimeDirectory=sddm-gnome-compat
+RuntimeDirectoryMode=0755
+
+[Install]
+WantedBy=graphical.target
