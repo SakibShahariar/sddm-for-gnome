@@ -1890,3 +1890,171 @@ bare-metal test and a clean-shutdown host trial pass.
    already packaged) and multi-user switch end-to-end VM test.
 4. Host trial with tty rescue documented (`SDDM-LOCK-TEST.txt` pattern),
    then consider upstream engagement (Option A convergence).
+
+---
+
+## Phase 4 — Security Audit, Packaging Validation, Deployment Readiness (2026-12-16, addendum)
+
+Scope honoured: no feature expansion, host untouched (no installs, no
+DM/PAM/SELinux changes on the physical machine), all runtime validation
+in the disposable Fedora 45 VM from Phase 3. Tags as before.
+
+### 27.1 Private socket security (before → after)
+
+- **Before:** GDBusServer socket chmod `0666` (world-connectable at the
+  filesystem layer; security rested entirely on the auth observer).
+  Directory `/run/sddm-gnome-compat/reauth` mode `0711`.
+- **After [VERIFIED code + host tests]:** socket `chown(uid, -1)` +
+  `chmod 0600` immediately after creation, before the address is
+  returned to the caller — the legitimate client (gnome-shell, same uid)
+  is unaffected; the observer checks (peer pid == captured pid, peer uid
+  == channel uid, starttime match, pidfd alive) are unchanged and remain
+  the primary boundary (root bypasses fs perms and is still rejected by
+  the observer — tested). GDM's own private servers use `0666` + uid-only
+  observer (`gdm-dbus-util.c:83–107`, `allow_user_function`); compat is
+  now stricter at both layers. **[VERIFIED]**
+- **Tests [VERIFIED]:** socket mode/owner asserted (`0600`, uid ==
+  caller); same-uid different-pid connection rejected; root (uid 0)
+  connection rejected despite CAP_DAC_OVERRIDE; kill -9 mid-conversation
+  leaves no worker processes (PDEATHSIG) and the stale socket is removed
+  by the next daemon startup's cleanup (only `dbus-*` entries in the
+  runtime dir are unlinked); client disconnect mid-conversation cleans
+  worker + socket. Repeated channel creation is exercised throughout
+  the suite (>15 channels across scenarios) without leaks; an explicit
+  fd-count assertion was not implemented **[UNVERIFIED micro-gap]**.
+
+### 27.2 Authentication rate limiting
+
+- **Before:** 5 failed attempts *per channel* — trivially resettable by
+  opening a new channel (bounded only by the 10/min channel-creation
+  limit and PAM's 2 s `pam_faildelay`).
+- **After [VERIFIED code + tests]:** per-uid failure window persisted
+  across channels in daemon memory (defaults: 5 failures / 120 s,
+  `--fail-limit`/`--fail-window-sec` or `COMPAT_FAIL_LIMIT`/
+  `COMPAT_FAIL_WINDOW_SEC`); `BeginVerification*` is refused with
+  `org.freedesktop.DBus.Error.Failed` ("too many failed authentication
+  attempts") *before* any PAM attempt (and therefore records no new
+  failure, so the window always drains); a success clears the history.
+  Memory is bounded (pruned on access, ≤64 timestamps/uid, entries
+  removed when drained). Residual: daemon restart clears the counter
+  (restarting the daemon already requires root). Host tests: limit
+  blocks the 4th Begin after 3 failures across channels (test limit=3,
+  window=10 s) and recovery succeeds after the window. VM: wrong-password
+  attempts through real PAM additionally incur `pam_faildelay` 2 s each.
+  On this Fedora profile there is **no `pam_faillock`** in
+  `password-auth` **[VERIFIED host]**, so the daemon window is currently
+  the only cross-channel brake; with `with-faillock` authselect profiles
+  the included stacks inherit faillock automatically **[LIKELY]**.
+
+### 27.3 PAM correctness in the VM (real stacks)
+
+- **Expired password [VERIFIED]:** `chage -d 0` on the VM user → lock →
+  submit current password → journal
+  `pam_unix(sddm-gnome-unlock-password:account): expired password for user sakib (root enforced)`
+  → Shell forced-change flow (`Current password:` → `New password:` →
+  `Retype new password:`, all relayed by the compat worker) →
+  `pam_unix(...:chauthtok): password changed for sakib` → unlock
+  succeeds with the *new* password; old password then rejected at auth
+  stage and new password accepted on the next cycle. `chage -l`
+  confirms the change took effect. This matches GDM 51.2 source order
+  (authenticate → acct → conditional chauthtok → reauth override →
+  setcred-REINITIALIZE override). Intentional-faithful divergence from a
+  login stack: **no session stack** exists in the compat services, so
+  `pam_open_session` can never run (worker also never calls it);
+  `pam_setcred(PAM_REINITIALIZE_CRED)` *is* called, mirroring GDM reauth.
+- **Locked account [VERIFIED]:** `usermod -L` → unlock attempt with the
+  correct password is rejected at the *authenticate* stage (locked
+  account never reaches acct override), dialog stays locked, SSH login
+  likewise denied; after `usermod -U` the same password unlocks.
+  (Account recovered offline via shadow edit after the test locked the
+  VM user out of SSH — see §27.5 note.)
+- **Disabled/expired distinction:** `pam_acct_mgmt` failures are
+  overridden for reauth exactly as GDM (51.2 worker), but authenticate-stage
+  failures (wrong password, locked account, faillock preauth when
+  enabled) are not. Documented in §22; VM-verified for the expired and
+  locked cases above.
+- **Cancellation/timeout [VERIFIED]:** protocol-level cancel (host suite:
+  `ConversationStopped`, no leaked worker, channel reusable); VM
+  conversation-timeout test with a 15 s drop-in deadline: worker was
+  killed on deadline (journal `conversation gdm-password timed out`),
+  lingered a few seconds before disappearing (observed; precise cause
+  **[UNVERIFIED]** — likely reap scheduling under load; no leak
+  ultimately), Shell auto-rebegan and a subsequent correct password
+  unlocked. Daemon kill -9: workers die via `PR_SET_PDEATHSIG`
+  (host-tested, no orphans).
+
+### 27.4 RPM packaging (built and exercised in the VM)
+
+- `rpmbuild -bb` succeeds on Fedora 45 (after fixing: Makefile multi-source
+  `install -D` → explicit `-d`+install; undefined `%{_pamdir}` → explicit
+  `/usr/lib/pam.d`; `%doc` double-ownership → explicit doc file list).
+  **[VERIFIED]**
+- **Package-level `Conflicts: gdm` removed** (it blocked installation
+  alongside GDM20 — reproduced in VM): runtime exclusion is via the
+  unit's `Conflicts=gdm.service` plus the daemon refusing to run when
+  the name is already owned. GDM remains installable as rollback.
+  **[VERIFIED]**
+- Install alongside GDM ✓; `%systemd_post` preset leaves the service
+  **disabled by default** (explicit admin enable required) ✓;
+  upgrade 0.1.0-1 → locally rebuilt 0.1.0-2 ✓ (service restart via
+  `%systemd_postun_with_restart`); uninstall removes binary/unit/policy/
+  PAM/docs/licenses with nothing left behind ✓. Lock/unlock verified
+  against the RPM-installed daemon before upgrade. **[VERIFIED]**
+- **SELinux:** manually labelling the binary `xdm_exec_t`
+  (`semanage fcontext` + `restorecon`) transitions the service to
+  `xdm_t`; lock/unlock then works with **zero AVCs** (enforcing).
+  The unlabelled (`bin_t` → `init_t`) operation also worked on
+  Workstation/unconfined, but `xdm_t` is the correct target domain.
+  **Gap:** the RPM does not yet ship file contexts/policy to label the
+  binary `xdm_exec_t` on a fresh system (manual `semanage` rule was used
+  in the VM). A `sddm-gnome-compat-selinux` subpackage (or contexts via
+  `selinux-policy` contribution) remains required before Fedora-repo
+  quality packaging. Interim documented commands are in §27.6. **[VERIFIED behaviour; packaging gap acknowledged]**
+
+### 27.5 CI
+
+`.github/workflows/build.yml` (fedora:45 container): warning-free
+production build → protocol probe (needs the `gdm` package installed
+for the typelib — caught by CI itself) → `make test-build` + full
+protocol/security suite as a non-root user (test-PAM mode refuses root
+by design; cross-UID root test skips where `doas` is unavailable).
+**Latest run: all steps PASS** (run 49721101530, job green in 1m23s;
+the one earlier failure was the missing-typelib probe step, fixed in
+`9c61e44`). **[VERIFIED via `gh run watch`]**
+
+### 27.6 Recovery documentation (verified in VM)
+
+`SDDM-LOCK-TEST.txt` (repo root) contains the exact tty/SSH rollback
+sequence: stop+disable compat → disable sddm → `enable --force gdm` →
+`set-default graphical.target` → sync → reboot → verify
+`Version` + lock/unlock. The sequence was executed end-to-end in the VM
+(RPM uninstall + GDM restore + reboot + GDM lock/unlock cycle ✓),
+with SSH root shells standing in for tty root logins (the tty login
+itself was not separately exercised **[UNVERIFIED]**). Interim SELinux
+labelling for manual installs (until a policy subpackage exists):
+```
+sudo semanage fcontext -a -t xdm_exec_t /usr/libexec/sddm-gnome-compat
+sudo restorecon -v /usr/libexec/sddm-gnome-compat
+sudo systemctl restart sddm-gnome-compat.service
+```
+
+### 27.7 Remaining blockers before physical-laptop testing
+
+1. **Suspend/resume is still unverified** (VM kernel hang in
+   suspend-devices with virtio-gpu; §26.3) — must be retested on bare
+   metal or with a different VM GPU model before trusting lid-close.
+2. **SELinux policy subpackage** so fresh RPM installs get `xdm_exec_t`
+   by default (currently manual `semanage` step; `init_t` fallback works
+   on Workstation but is broader than intended).
+3. **RPM build in mock** (only `rpmbuild` in a dev VM so far) and the
+   fd-count leak assertion noted in §27.1.
+4. **Confined-user SELinux spins**, fingerprint mechanism, multi-user
+   switch end-to-end, and homed users remain untested/out of scope.
+5. Physical-keyboard `Super+L` reliability was flaky only through QMP
+   injection; bare-metal keypress testing is part of the host trial.
+
+**Deployment-readiness verdict:** the package + security + PAM + rollback
+tests above pass in the VM, but the service is **not yet approved for the
+daily host**. It is approved for a supervised bare-metal trial with the
+§27.6 rollback path rehearsed, contingent on (1) and a normal
+install→enable→lock/unlock→rollback cycle on that machine.
