@@ -141,3 +141,17 @@ any code moves.
   **[VERIFIED]**
 - VM matrix + integrated suite results: RESEARCH.md §30.2.
   Standalone daemon still byte-identical fallback (73/73 host).
+
+## Stage 5 record (switch-user / transient displays)
+
+- Patch1001 regenerated as the combined Stage 4+5 patch, sha256
+  `0c9cc31b860caf0eafac1b6746e31fb22344b12832ba86010ebdb25adf447942`;
+  Patch1000+1001 stack applies cleanly on pristine+Fedora tree
+  (byte-identical result). Spec already carried Patch1001 from
+  Stage 4 — no spec change needed for Stage 5.
+- Mock build (Patch1000+1001): **success** (main RPM 632K);
+  installed in VM, factory-created greeter + lock cycle pass,
+  no AVCs. **[VERIFIED]**
+- Two-user VM matrix: RESEARCH.md §31.2. Known upstream
+  limitation recorded there (autologin-service sessions are not
+  matched by SDDM's ReuseSession check after daemon restart).

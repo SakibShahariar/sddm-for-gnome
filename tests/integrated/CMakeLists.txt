@@ -8,6 +8,7 @@ if(NOT DEFINED FORK_SRC)
 endif()
 
 find_package(Qt6 REQUIRED COMPONENTS Core DBus Network Qml)
+# (DBus needed by GnomeCompatBridge.cpp's DaemonApp/SeatManager includes)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(GIO REQUIRED gio-unix-2.0)
 pkg_check_modules(XAU REQUIRED xau)
@@ -40,7 +41,7 @@ set_source_files_properties(
     ${FORK_SRC}/src/daemon/gnome/gnome-compat.c
     PROPERTIES LANGUAGE C)
 target_link_libraries(sddm-gnome-integrated-test
-    Qt6::Core Qt6::Network Qt6::Qml ${GIO_LIBRARIES} pam pthread)
+    Qt6::Core Qt6::DBus Qt6::Network Qt6::Qml ${GIO_LIBRARIES} pam pthread)
 
 # Test sddm-helper (real helper sources + COMPAT_TESTING fake backend).
 add_executable(sddm-helper

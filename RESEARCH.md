@@ -2550,3 +2550,64 @@ libgdm's goto-login path).
   restart behavior generally); multi-seat beyond seat0 validated
   by code path + single-seat VM only; VT_OPENQRY failure path
   code-inspected only.
+
+### 31.2 Implementation and two-user validation
+
+Implemented in Patch1001 (regenerated as the combined Stage 4+5
+patch, sha256 `0c9cc31b…`; stack Patch1000+1001 applies cleanly on
+pristine+Fedora and reproduces the dev tree byte-identically):
+
+- `Seat::greeterDisplay()`/`SeatManager::ensureGreeterDisplay()`
+  (dedup with explicit `VirtualTerminal::jumpToVt` on the dedup-hit
+  path — libgdm's own logind activation silently no-ops in our VM
+  attempts and the factory must guarantee the greeter ends up in
+  front), `SeatManager::seat()` lookup with **no seat0 fallback**
+  (unknown seat = factory failure).
+- GLib factory is async: per-seat in-flight dedup (concurrent calls
+  share one bridge creation), 10 s timeout, real Display stub
+  objects (`GetId/GetSeatId/GetSessionId/IsInitial/
+  GetRemoteHostname/IsLocal`; seat0_\<vt\> paths — hyphens are
+  invalid in D-Bus object paths, caught by the suite), replaced
+  per seat and unregistered at stop. `CreateUserDisplay` reuses
+  the ensure flow after uid validation (autologin-user semantics
+  not implemented — Shell never calls it); `DestroyUserDisplay`
+  remains a validated no-op.
+
+VM two-user matrix (direct-built daemon, then mock-RPM daemon):
+sakib session locked → libgdm `goto_login_session_sync` from
+inside the graphical session (systemd-run scope in the session
+slice — the authentic Shell code path) creates greeter on a new
+VT while sakib's session stays locked/online ✓; wrong password
+at greeter rejected, retry with correct user2 password logs in
+(second Wayland session on its own VT, both sessions
+independently identifiable, two gnome-shell processes) ✓;
+switch back via a second goto + greeter login as sakib reactivates
+the *same* logind session (id preserved, unlocked via SDDM
+ReuseSession) ✓; Esc/VT-switch cancel keeps sakib usable and
+retains the greeter for dedup reuse (next goto activates the same
+greeter session, no duplicate) ✓; three *concurrent* direct
+`CreateTransientDisplay` calls return the same path with exactly
+one greeter ✓; user2 logout leaves sakib session intact/front ✓;
+greeter-qt6+weston SIGKILL: display removed, sakib intact, next
+goto creates a fresh greeter ✓ (killing only the greeter helper
+leaves weston+greeter orphaned but functional — recorded);
+daemon SIGKILL during switch: helper/greeter session ends with
+the daemon, systemd restarts it, fresh greeter appears, sakib
+session survives, recovery via greeter login or VT switch ✓;
+broken compositor command: upstream respawn loop, sakib session
+intact throughout ✓ (pre-existing upstream behavior).
+**Daemon-restart reuse limitation (upstream, not Stage 5):** a
+session created via `sddm-autologin` has logind service
+`sddm-autologin`, which SDDM's reuse check (service == `sddm`)
+does not match, so greeter login after a daemon restart starts a
+*new* session attempt (which then fails against the running user
+manager) instead of reactivating the old one; VT-switch to the
+old session recovers. Documented, not introduced by Stage 5.
+
+Mock RPM (Patch1000+1001): **build success**; installed in VM,
+factory-create greeter + lock cycle verified, no AVCs. Multi-seat
+beyond seat0: code paths are seat-parameterized with no seat0
+fallback; physical multi-seat remains **[UNVERIFIED]** (VM has
+seat0 only). VT_OPENQRY allocation-failure path code-inspected
+only. Integrated suite: **74/74** (incl. factory dedup path via
+fake Seat override in the test host).

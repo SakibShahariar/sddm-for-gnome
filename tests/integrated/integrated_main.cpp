@@ -17,6 +17,8 @@
 #include "gnome/gnome-compat.h"
 
 #include <QCoreApplication>
+#include <QDBusConnection>
+#include <QDBusInterface>
 #include <QDebug>
 #include <QFile>
 #include <QMetaObject>
@@ -48,6 +50,24 @@ public slots:
     }
 };
 
+// Test override: no SeatManager in the harness — drive the fake
+// SDDM Seat on the private bus (logs SWITCH_GREETER for the suite).
+class TestBridge : public SDDM::GnomeCompatBridge {
+protected:
+    bool ensureGreeterDisplay(const QString &seatName, QString *displayPath) override
+    {
+        QString seatPath = QStringLiteral("/org/freedesktop/DisplayManager/Seat");
+        if (seatName.startsWith(QLatin1String("seat")))
+            seatPath += seatName.mid(4);
+        QDBusInterface seatIface(QStringLiteral("org.freedesktop.DisplayManager"), seatPath,
+                                 QStringLiteral("org.freedesktop.DisplayManager.Seat"),
+                                 QDBusConnection::systemBus());
+        seatIface.call(QStringLiteral("SwitchToGreeter"));
+        *displayPath = QStringLiteral("/org/gnome/DisplayManager/Displays/%1_test").arg(seatName);
+        return true;
+    }
+};
+
 int main(int argc, char **argv)
 {
     // Parse --runtime-dir like the standalone harness expects.
@@ -72,7 +92,7 @@ int main(int argc, char **argv)
     watcher.detach();
 
     BridgeLogger logger;
-    SDDM::GnomeCompatBridge bridge;
+    TestBridge bridge;
     QObject::connect(&bridge, &SDDM::GnomeCompatBridge::channelOpened, &logger,
             [&](qint64 pid) { logger.onEvent(QStringLiteral("channel-opened"), pid, QString()); });
     QObject::connect(&bridge, &SDDM::GnomeCompatBridge::channelClosed, &logger,
