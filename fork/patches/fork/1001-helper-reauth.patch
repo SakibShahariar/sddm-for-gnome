@@ -258,17 +258,49 @@ index b6c5958..325cd42 100644
      if (arguments.contains(QStringLiteral("--help")) || arguments.contains(QStringLiteral("-h"))) {
          std::cout << "Usage: sddm [options]\n"
                    << "Options: \n"
+diff --git a/src/daemon/Display.cpp b/src/daemon/Display.cpp
+index 4014e0d..42a9b8f 100644
+--- a/src/daemon/Display.cpp
++++ b/src/daemon/Display.cpp
+@@ -198,6 +198,10 @@ namespace SDDM {
+         return m_seat;
+     }
+ 
++    bool Display::isGreeterRunning() const {
++        return m_greeter->isRunning();
++    }
++
+     bool Display::start() {
+         return m_started || m_displayServer->start();
+     }
+diff --git a/src/daemon/Display.h b/src/daemon/Display.h
+index 98ca006..d77eba4 100644
+--- a/src/daemon/Display.h
++++ b/src/daemon/Display.h
+@@ -64,6 +64,7 @@ namespace SDDM {
+         QString reuseSessionId() const { return m_reuseSessionId; }
+ 
+         Seat *seat() const;
++        bool isGreeterRunning() const;
+ 
+     public slots:
+         bool start();
 diff --git a/src/daemon/GnomeCompatBridge.cpp b/src/daemon/GnomeCompatBridge.cpp
-index 6ac6e31..2f9933b 100644
+index 6ac6e31..b85a993 100644
 --- a/src/daemon/GnomeCompatBridge.cpp
 +++ b/src/daemon/GnomeCompatBridge.cpp
-@@ -5,12 +5,29 @@
+@@ -5,12 +5,34 @@
  
  #include "GnomeCompatBridge.h"
  
 +#include "Auth.h"
 +#include "AuthPrompt.h"
 +#include "AuthRequest.h"
++#ifndef COMPAT_TESTING
++#include "DaemonApp.h"
++#include "Display.h"
++#include "SeatManager.h"
++#endif
 +
  #include <QDebug>
  #include <QMetaObject>
@@ -292,7 +324,7 @@ index 6ac6e31..2f9933b 100644
      GnomeCompatBridge::GnomeCompatBridge(QObject *parent)
          : QObject(parent)
      {
-@@ -19,23 +36,57 @@ namespace SDDM {
+@@ -19,23 +41,58 @@ namespace SDDM {
      GnomeCompatBridge::~GnomeCompatBridge()
      {
          stop();
@@ -348,11 +380,12 @@ index 6ac6e31..2f9933b 100644
 +        config.auth.auth_create = &GnomeCompatBridge::authCreateCb;
 +        config.auth.auth_cancel = &GnomeCompatBridge::authCancelCb;
 +        config.auth.auth_answer = &GnomeCompatBridge::authAnswerCb;
++        config.auth.display_create_transient = &GnomeCompatBridge::displayCreateCb;
 +        config.auth.auth_data = this;
          m_handle = gnome_compat_start(&config, &GnomeCompatBridge::bridgeCallback, this);
          m_started = m_handle != nullptr;
          if (!m_started)
-@@ -70,4 +121,119 @@ namespace SDDM {
+@@ -70,4 +127,157 @@ namespace SDDM {
          }
      }
  
@@ -430,6 +463,44 @@ index 6ac6e31..2f9933b 100644
 +                                    prompt->hidden() ? TRUE : FALSE);
 +    }
 +
++    void GnomeCompatBridge::displayCreateCb(void *data, guint64 token, const char *seatName)
++    {
++        QMetaObject::invokeMethod(static_cast<QObject *>(data), "createTransientDisplay",
++                                  Qt::QueuedConnection, Q_ARG(quint64, token),
++                                  Q_ARG(QString, QString::fromUtf8(seatName)));
++    }
++
++    bool GnomeCompatBridge::ensureGreeterDisplay(const QString &seatName, QString *displayPath)
++    {
++#ifdef COMPAT_TESTING
++        // Test hosts override this hook (no DaemonApp/SeatManager).
++        Q_UNUSED(seatName);
++        Q_UNUSED(displayPath);
++        return false;
++#else
++        auto *app = qobject_cast<DaemonApp *>(parent());
++        if (!app || !app->seatManager())
++            return false;
++        bool created = false;
++        Display *display = app->seatManager()->ensureGreeterDisplay(seatName, &created);
++        if (!display)
++            return false;
++        *displayPath = QStringLiteral("/org/gnome/DisplayManager/Displays/%1_%2")
++                           .arg(seatName)
++                           .arg(display->terminalId());
++        return true;
++#endif
++    }
++
++    void GnomeCompatBridge::createTransientDisplay(quint64 token, const QString &seatName)
++    {
++        QString displayPath;
++        bool ok = ensureGreeterDisplay(seatName, &displayPath);
++        gnome_compat_deliver_display_result(token, ok ? TRUE : FALSE,
++                                            ok ? displayPath.toUtf8().constData() : nullptr,
++                                            seatName.toUtf8().constData());
++    }
++
 +    void GnomeCompatBridge::deliverAnswer(quint64 token, const QString &answer)
 +    {
 +        BrokerConv *conv = m_convs.value(token, nullptr);
@@ -473,7 +544,7 @@ index 6ac6e31..2f9933b 100644
 +
  }
 diff --git a/src/daemon/GnomeCompatBridge.h b/src/daemon/GnomeCompatBridge.h
-index 53f557d..950fc8e 100644
+index 53f557d..afa060f 100644
 --- a/src/daemon/GnomeCompatBridge.h
 +++ b/src/daemon/GnomeCompatBridge.h
 @@ -1,25 +1,30 @@
@@ -511,7 +582,7 @@ index 53f557d..950fc8e 100644
      class GnomeCompatBridge : public QObject {
          Q_OBJECT
      public:
-@@ -37,9 +42,24 @@ namespace SDDM {
+@@ -37,9 +42,33 @@ namespace SDDM {
  
      public slots:
          void deliverEvent(const QString &event, qint64 peerPid);
@@ -521,6 +592,14 @@ index 53f557d..950fc8e 100644
 +                        const QString &tty);
 +        void cancelAuth(quint64 token);
 +        void deliverAnswer(quint64 token, const QString &answer);
++        void createTransientDisplay(quint64 token, const QString &seatName);
++
++    protected:
++        // Stage 5 hook: production uses DaemonApp's SeatManager;
++        // the integrated test host overrides this. Sets *displayPath
++        // on success.
++        virtual bool ensureGreeterDisplay(const QString &seatName,
++                                          QString *displayPath);
  
      private:
 +        struct BrokerConv;
@@ -530,14 +609,119 @@ index 53f557d..950fc8e 100644
 +                                 const char *tty);
 +        static void authCancelCb(void *data, guint64 token);
 +        static void authAnswerCb(void *data, guint64 token, const char *answer);
++        static void displayCreateCb(void *data, guint64 token, const char *seatName);
 +        void presentNextPrompt(BrokerConv *conv);
 +        void finishConversation(BrokerConv *conv, int result, const QString &message);
 +        QHash<quint64, BrokerConv *> m_convs;
          GnomeCompat *m_handle { nullptr };
          bool m_started { false };
      };
+diff --git a/src/daemon/Seat.cpp b/src/daemon/Seat.cpp
+index ec2bf8a..3cfadd4 100644
+--- a/src/daemon/Seat.cpp
++++ b/src/daemon/Seat.cpp
+@@ -44,6 +44,18 @@ namespace SDDM {
+         return m_name;
+     }
+ 
++    const QVector<Display *> &Seat::displays() const {
++        return m_displays;
++    }
++
++    Display *Seat::greeterDisplay() const {
++        for (Display *display : m_displays) {
++            if (display->isGreeterRunning())
++                return display;
++        }
++        return nullptr;
++    }
++
+     void Seat::createDisplay(Display::DisplayServerType serverType) {
+         //reload config if needed
+         mainConfig.load();
+diff --git a/src/daemon/Seat.h b/src/daemon/Seat.h
+index 82294de..52f458e 100644
+--- a/src/daemon/Seat.h
++++ b/src/daemon/Seat.h
+@@ -35,6 +35,8 @@ namespace SDDM {
+ 
+         const QString &name() const;
+         void createDisplay(Display::DisplayServerType serverType);
++        const QVector<Display *> &displays() const;
++        Display *greeterDisplay() const;
+ 
+     public slots:
+         void removeDisplay(SDDM::Display* display);
+diff --git a/src/daemon/SeatManager.cpp b/src/daemon/SeatManager.cpp
+index 39d8b85..2f2150d 100644
+--- a/src/daemon/SeatManager.cpp
++++ b/src/daemon/SeatManager.cpp
+@@ -21,6 +21,7 @@
+ 
+ #include "DaemonApp.h"
+ #include "Seat.h"
++#include "VirtualTerminal.h"
+ 
+ #include <QDBusConnection>
+ #include <QDBusMessage>
+@@ -148,6 +149,31 @@ namespace SDDM {
+         emit seatRemoved(name);
+     }
+ 
++    Seat *SeatManager::seat(const QString &name) const {
++        return m_seats.value(name, nullptr);
++    }
++
++    Display *SeatManager::ensureGreeterDisplay(const QString &name, bool *created) {
++        Seat *seat = m_seats.value(name, nullptr);
++        if (seat == nullptr)
++            return nullptr;
++        if (Display *greeter = seat->greeterDisplay()) {
++            if (created)
++                *created = false;
++            // Dedup hit (e.g. libgdm's logind activation fell back to
++            // the factory): explicitly activate the greeter VT so
++            // CreateTransientDisplay always ends with the greeter in
++            // front, matching GDM's create-then-show semantics.
++            VirtualTerminal::jumpToVt(greeter->terminalId(), true);
++            return greeter;
++        }
++        seat->createDisplay(Display::defaultDisplayServerType());
++        if (created)
++            *created = true;
++        const QVector<Display *> &displays = seat->displays();
++        return displays.isEmpty() ? nullptr : displays.last();
++    }
++
+     void SeatManager::switchToGreeter(const QString &name) {
+         // check if seat exists
+         if (!m_seats.contains(name))
+diff --git a/src/daemon/SeatManager.h b/src/daemon/SeatManager.h
+index aa43047..0384c66 100644
+--- a/src/daemon/SeatManager.h
++++ b/src/daemon/SeatManager.h
+@@ -25,6 +25,7 @@
+ #include <QDBusObjectPath>
+ 
+ namespace SDDM {
++    class Display;
+     class Seat;
+     class LogindSeat;
+ 
+@@ -37,6 +38,11 @@ namespace SDDM {
+         void createSeat(const QString &name);
+         void removeSeat(const QString &name);
+         void switchToGreeter(const QString &seat);
++        Seat *seat(const QString &name) const;
++        // Stage 5: return the seat's running greeter display, or
++        // create exactly one. Sets *created when a new display was
++        // made. Returns nullptr when the seat does not exist.
++        Display *ensureGreeterDisplay(const QString &name, bool *created = nullptr);
+ 
+     Q_SIGNALS:
+         void seatCreated(const QString &name);
 diff --git a/src/daemon/gnome/gnome-compat.c b/src/daemon/gnome/gnome-compat.c
-index e33c685..6fb4160 100644
+index e33c685..a990ced 100644
 --- a/src/daemon/gnome/gnome-compat.c
 +++ b/src/daemon/gnome/gnome-compat.c
 @@ -9,13 +9,70 @@
@@ -624,7 +808,24 @@ index e33c685..6fb4160 100644
  
  #define COMPAT_NAME "org.gnome.DisplayManager"
  #define MANAGER_PATH "/org/gnome/DisplayManager/Manager"
-@@ -194,6 +253,7 @@ typedef struct {
+@@ -38,8 +97,6 @@
+ #define LOGIN1_PATH "/org/freedesktop/login1"
+ #define LOGIN1_MANAGER_IFACE "org.freedesktop.login1.Manager"
+ #define LOGIN1_SESSION_IFACE "org.freedesktop.login1.Session"
+-#define SDDM_NAME "org.freedesktop.DisplayManager"
+-#define SDDM_SEAT_IFACE "org.freedesktop.DisplayManager.Seat"
+ #define COMPAT_VERSION "3.6.0"
+ 
+ #define CHANNEL_IDLE_TIMEOUT_SEC 180
+@@ -50,6 +107,7 @@
+ #define RATE_LIMIT_PER_MIN 10
+ 
+ static void bridge_emit (const char *event, long peer_pid);
++static gboolean display_result_cb (gpointer data);
+ 
+ /* The GLib thread's context, assigned in gnome_thread_main (tail). */
+ static GMainContext *glib_ctx;
+@@ -194,6 +252,7 @@ typedef struct {
      gint fail_window_sec;
      gint rate_window_sec;
      gint conversation_timeout_sec;
@@ -632,7 +833,7 @@ index e33c685..6fb4160 100644
  } Options;
  
  static Options opt;
-@@ -201,24 +261,30 @@ static GDBusConnection *system_conn = NULL;
+@@ -201,24 +260,30 @@ static GDBusConnection *system_conn = NULL;
  static GMainLoop *main_loop = NULL;
  static char *self_exe = NULL;
  static GHashTable *channels_by_session; /* session_id -> Channel* */
@@ -672,7 +873,7 @@ index e33c685..6fb4160 100644
      gboolean cleaned;   /* conversation_cleanup() already ran */
  };
  
-@@ -549,21 +615,16 @@ logind_unlock_session (const char *session_id)
+@@ -549,21 +614,16 @@ logind_unlock_session (const char *session_id)
  /* ------------------------------------------------------------------ */
  /* Worker management                                                  */
  
@@ -698,7 +899,7 @@ index e33c685..6fb4160 100644
      if (ch->client_conn != NULL) {
          emit_verifier_signal (ch, "VerificationFailed",
                                g_variant_new ("(s)", conv->service));
-@@ -571,288 +632,224 @@ conv_deadline_cb (gpointer user_data)
+@@ -571,288 +631,226 @@ conv_deadline_cb (gpointer user_data)
                                g_variant_new ("(s)", conv->service));
      }
      conv->done = TRUE;
@@ -792,8 +993,7 @@ index e33c685..6fb4160 100644
 +
  static void
 -conv_child_watch (GPid pid, gint status, gpointer data)
-+deliver_task_free (gpointer data)
- {
+-{
 -    Conversation *conv = data;
 -    (void) pid; (void) status;
 -    conv->child_watch = NULL; /* source auto-removed after dispatch */
@@ -807,6 +1007,8 @@ index e33c685..6fb4160 100644
 -        }
 -    }
 -    conversation_cleanup (conv);
++deliver_task_free (gpointer data)
++{
 +    DeliverTask *task = data;
 +    g_free (task->text);
 +    g_free (task->message);
@@ -819,6 +1021,8 @@ index e33c685..6fb4160 100644
  {
 -    Conversation *conv = data;
 +    DeliverTask *task = data;
++    if (task->kind == 3)
++        return display_result_cb (task);
 +    Conversation *conv = find_conversation_by_token (task->token);
 +    if (conv == NULL)
 +        return G_SOURCE_REMOVE;
@@ -849,9 +1053,8 @@ index e33c685..6fb4160 100644
 -            memcpy (payload, conv->rxbuf->str + 8, len32);
 -            payload[len32] = '\0';
 -            g_string_erase (conv->rxbuf, 0, 8 + len32);
--
+ 
 -            if (ftype == FRAME_READY) {
-+
 +    if (task->kind == 0) { /* prompt */
 +        if (conv->done || conv->cancel_kind != CANCEL_NONE)
 +            return G_SOURCE_REMOVE;
@@ -1156,7 +1359,7 @@ index e33c685..6fb4160 100644
      {
          GSource *src = g_timeout_source_new_seconds (
              opt.conversation_timeout_sec > 0 ? opt.conversation_timeout_sec
-@@ -860,9 +857,18 @@ spawn_worker (Channel *ch, const char *wire_service,
+@@ -860,9 +858,18 @@ spawn_worker (Channel *ch, const char *wire_service,
          g_source_set_callback (src, (GSourceFunc) conv_deadline_cb, conv, NULL);
          conv->deadline_source = attach_source (src);
      }
@@ -1175,7 +1378,7 @@ index e33c685..6fb4160 100644
  /* ------------------------------------------------------------------ */
  /* Channel lifecycle                                                  */
  
-@@ -885,7 +891,11 @@ channel_close (Channel *ch)
+@@ -885,7 +892,11 @@ channel_close (Channel *ch)
      GList *convs = g_hash_table_get_values (ch->conversations);
      for (GList *l = convs; l != NULL; l = l->next) {
          Conversation *conv = l->data;
@@ -1188,7 +1391,7 @@ index e33c685..6fb4160 100644
      }
      g_list_free (convs);
      /* conversation_cleanup removes each from the hash (destroy fn is
-@@ -1127,16 +1137,16 @@ verifier_method_call (GDBusConnection *conn, const char *sender,
+@@ -1127,16 +1138,16 @@ verifier_method_call (GDBusConnection *conn, const char *sender,
          GList *convs = g_hash_table_get_values (ch->conversations);
          for (GList *l = convs; l != NULL; l = l->next) {
              Conversation *conv = l->data;
@@ -1215,7 +1418,7 @@ index e33c685..6fb4160 100644
          }
          g_list_free (convs);
          g_dbus_method_invocation_return_value (invocation, NULL);
-@@ -1147,17 +1157,15 @@ verifier_method_call (GDBusConnection *conn, const char *sender,
+@@ -1147,17 +1158,15 @@ verifier_method_call (GDBusConnection *conn, const char *sender,
          const char *service, *answer;
          g_variant_get (parameters, "(&s&s)", &service, &answer);
          Conversation *conv = find_conversation (ch, service);
@@ -1238,7 +1441,7 @@ index e33c685..6fb4160 100644
          g_dbus_method_invocation_return_value (invocation, NULL);
          return;
      }
-@@ -1219,7 +1227,7 @@ verifier_method_call (GDBusConnection *conn, const char *sender,
+@@ -1219,7 +1228,7 @@ verifier_method_call (GDBusConnection *conn, const char *sender,
                  "Could not create authentication helper process");
              return;
          }
@@ -1247,7 +1450,7 @@ index e33c685..6fb4160 100644
          if (conv == NULL) {
              g_dbus_method_invocation_return_error (invocation,
                  G_DBUS_ERROR, G_DBUS_ERROR_SPAWN_FAILED,
-@@ -1265,13 +1273,15 @@ choice_method_call (GDBusConnection *conn, const char *sender,
+@@ -1265,13 +1274,15 @@ choice_method_call (GDBusConnection *conn, const char *sender,
          const char *service, *choice;
          g_variant_get (parameters, "(&s&s)", &service, &choice);
          Conversation *conv = find_conversation (ch, service);
@@ -1266,7 +1469,7 @@ index e33c685..6fb4160 100644
          g_dbus_method_invocation_return_value (invocation, NULL);
          return;
      }
-@@ -1295,13 +1305,15 @@ customjson_method_call (GDBusConnection *conn, const char *sender,
+@@ -1295,13 +1306,15 @@ customjson_method_call (GDBusConnection *conn, const char *sender,
          const char *service, *reply;
          g_variant_get (parameters, "(&s&s)", &service, &reply);
          Conversation *conv = find_conversation (ch, service);
@@ -1285,7 +1488,7 @@ index e33c685..6fb4160 100644
          g_dbus_method_invocation_return_value (invocation, NULL);
          return;
      }
-@@ -1310,14 +1322,18 @@ customjson_method_call (GDBusConnection *conn, const char *sender,
+@@ -1310,14 +1323,18 @@ customjson_method_call (GDBusConnection *conn, const char *sender,
          g_variant_get (parameters, "(&s&s)", &service, &errmsg);
          Conversation *conv = find_conversation (ch, service);
          g_dbus_method_invocation_return_value (invocation, NULL);
@@ -1306,7 +1509,369 @@ index e33c685..6fb4160 100644
          }
          (void) errmsg;
          return;
-@@ -1928,6 +1944,7 @@ apply_config (const GnomeCompatConfig *config)
+@@ -1729,20 +1746,212 @@ static const GDBusInterfaceVTable manager_vtable = {
+ };
+ 
+ /* ------------------------------------------------------------------ */
+-/* LocalDisplayFactory (system bus)                                   */
++/* LocalDisplayFactory (system bus) — Stage 5 transient displays      */
++/*                                                                    */
++/* CreateTransientDisplay/CreateUserDisplay are async: the GLib      */
++/* handler validates the caller, dedups in-flight requests per seat, */
++/* asks the Qt bridge to ensure a greeter display on that seat       */
++/* (SeatManager::ensureGreeterDisplay), and replies when the bridge  */
++/* delivers the result (10 s timeout). DestroyUserDisplay remains a  */
++/* validated no-op (see audit: Shell never calls it; destroying a    */
++/* live greeter mid-auth would be unsafe).                           */
++
++typedef struct {
++    GDBusMethodInvocation *invocation;
++    gboolean wants_path; /* CreateTransientDisplay expects (o) reply */
++} PendingInvocation;
++
++typedef struct {
++    guint64 token;
++    char *seat;
++    GList *invocations; /* PendingInvocation* */
++    GSource *timeout_source;
++} PendingDisplay;
++
++typedef struct {
++    char *seat_id;
++    char *id; /* object path */
++    guint reg_display;
++    guint reg_local;
++} DisplayStub;
++
++static GHashTable *pending_display_by_token; /* token -> PendingDisplay* */
++static GHashTable *display_path_by_seat;     /* seat -> path (owned) */
++static GHashTable *display_stub_by_path;     /* path -> DisplayStub* */
++static guint64 next_display_token = 1;
++
++static const char *DISPLAY_XML =
++    "<node>"
++    "  <interface name=\"org.gnome.DisplayManager.Display\">"
++    "    <method name=\"GetId\"><arg type=\"s\" direction=\"out\"/></method>"
++    "    <method name=\"GetSeatId\"><arg type=\"s\" direction=\"out\"/></method>"
++    "    <method name=\"GetSessionId\"><arg type=\"s\" direction=\"out\"/></method>"
++    "    <method name=\"IsInitial\"><arg type=\"b\" direction=\"out\"/></method>"
++    "    <method name=\"GetRemoteHostname\"><arg type=\"s\" direction=\"out\"/></method>"
++    "    <method name=\"IsLocal\"><arg type=\"b\" direction=\"out\"/></method>"
++    "  </interface>"
++    "  <interface name=\"org.gnome.DisplayManager.LocalDisplay\"/>"
++    "</node>";
++
++static void
++display_method_call (GDBusConnection *conn, const char *sender,
++                     const char *object_path, const char *interface_name,
++                     const char *method_name, GVariant *parameters,
++                     GDBusMethodInvocation *invocation, gpointer user_data)
++{
++    DisplayStub *stub = user_data;
++    (void) conn; (void) sender; (void) object_path; (void) interface_name;
++    (void) parameters;
++    if (g_strcmp0 (method_name, "GetId") == 0)
++        g_dbus_method_invocation_return_value (invocation,
++                                               g_variant_new ("(s)", stub->id));
++    else if (g_strcmp0 (method_name, "GetSeatId") == 0)
++        g_dbus_method_invocation_return_value (invocation,
++                                               g_variant_new ("(s)", stub->seat_id));
++    else if (g_strcmp0 (method_name, "GetSessionId") == 0)
++        g_dbus_method_invocation_return_value (invocation,
++                                               g_variant_new ("(s)", ""));
++    else if (g_strcmp0 (method_name, "IsInitial") == 0)
++        g_dbus_method_invocation_return_value (invocation,
++                                               g_variant_new ("(b)", FALSE));
++    else if (g_strcmp0 (method_name, "GetRemoteHostname") == 0)
++        g_dbus_method_invocation_return_value (invocation,
++                                               g_variant_new ("(s)", ""));
++    else if (g_strcmp0 (method_name, "IsLocal") == 0)
++        g_dbus_method_invocation_return_value (invocation,
++                                               g_variant_new ("(b)", TRUE));
++    else
++        g_dbus_method_invocation_return_error (invocation,
++            G_DBUS_ERROR, G_DBUS_ERROR_UNKNOWN_METHOD, "no such method");
++}
++
++static GVariant *
++display_get_property (GDBusConnection *conn, const char *sender,
++                      const char *object_path, const char *interface_name,
++                      const char *property_name, GError **error,
++                      gpointer user_data)
++{
++    (void) conn; (void) sender; (void) object_path; (void) interface_name;
++    (void) user_data;
++    g_set_error (error, G_DBUS_ERROR, G_DBUS_ERROR_UNKNOWN_PROPERTY,
++                 "unknown property %s", property_name);
++    return NULL;
++}
++
++static const GDBusInterfaceVTable display_vtable = {
++    .method_call = display_method_call,
++    .get_property = display_get_property,
++};
++
++static const GDBusInterfaceVTable local_display_vtable = {
++    .method_call = display_method_call,
++    .get_property = display_get_property,
++};
++
++static void
++unregister_display_stub (const char *path)
++{
++    DisplayStub *stub =
++        g_hash_table_lookup (display_stub_by_path, path);
++    if (stub == NULL)
++        return;
++    if (system_conn != NULL) {
++        if (stub->reg_display != 0)
++            g_dbus_connection_unregister_object (system_conn, stub->reg_display);
++        if (stub->reg_local != 0)
++            g_dbus_connection_unregister_object (system_conn, stub->reg_local);
++    }
++    g_hash_table_remove (display_stub_by_path, path);
++    /* Drop the seat->path back-reference if it points at this path. */
++    {
++        GHashTableIter iter;
++        gpointer key, val;
++        g_hash_table_iter_init (&iter, display_path_by_seat);
++        while (g_hash_table_iter_next (&iter, &key, &val)) {
++            if (g_strcmp0 ((const char *) val, path) == 0) {
++                g_hash_table_iter_remove (&iter);
++                break;
++            }
++        }
++    }
++    g_free (stub->seat_id);
++    g_free (stub->id);
++    g_free (stub);
++}
++
++static void
++register_display_stub (const char *seat_id, const char *path)
++{
++    const char *old = g_hash_table_lookup (display_path_by_seat, seat_id);
++    if (old != NULL)
++        unregister_display_stub (old);
++
++    static GDBusNodeInfo *node = NULL;
++    if (node == NULL)
++        node = g_dbus_node_info_new_for_xml (DISPLAY_XML, NULL);
++    const GDBusInterfaceInfo *dinfo =
++        g_dbus_node_info_lookup_interface (node, "org.gnome.DisplayManager.Display");
++    const GDBusInterfaceInfo *linfo =
++        g_dbus_node_info_lookup_interface (node, "org.gnome.DisplayManager.LocalDisplay");
++
++    DisplayStub *stub = g_new0 (DisplayStub, 1);
++    stub->seat_id = g_strdup (seat_id);
++    stub->id = g_strdup (path);
++    stub->reg_display = g_dbus_connection_register_object (
++        system_conn, path, (GDBusInterfaceInfo *) dinfo,
++        &display_vtable, stub, NULL, NULL);
++    stub->reg_local = g_dbus_connection_register_object (
++        system_conn, path, (GDBusInterfaceInfo *) linfo,
++        &local_display_vtable, stub, NULL, NULL);
++    g_hash_table_insert (display_stub_by_path, g_strdup (path), stub);
++    g_hash_table_insert (display_path_by_seat, g_strdup (seat_id), g_strdup (path));
++}
++
++static void
++pending_display_free (PendingDisplay *pd)
++{
++    if (pd->timeout_source != NULL) {
++        g_source_destroy (pd->timeout_source);
++        pd->timeout_source = NULL;
++    }
++    for (GList *l = pd->invocations; l != NULL; l = l->next) {
++        PendingInvocation *pi = l->data;
++        g_free (pi);
++    }
++    g_list_free (pd->invocations);
++    g_free (pd->seat);
++    g_free (pd);
++}
++
++static void
++pending_display_reply (PendingDisplay *pd, gboolean ok, const char *path)
++{
++    for (GList *l = pd->invocations; l != NULL; l = l->next) {
++        PendingInvocation *pi = l->data;
++        if (!ok) {
++            g_dbus_method_invocation_return_error (
++                pi->invocation, G_DBUS_ERROR, G_DBUS_ERROR_FAILED,
++                "failed to create transient display");
++        } else if (pi->wants_path) {
++            g_dbus_method_invocation_return_value (
++                pi->invocation, g_variant_new ("(o)", path));
++        } else {
++            g_dbus_method_invocation_return_value (pi->invocation, NULL);
++        }
++    }
++}
+ 
+ static gboolean
+-sddm_switch_to_greeter (const char *seat_name)
++display_timeout_cb (gpointer data)
+ {
+-    char *path = g_strdup_printf ("/org/freedesktop/DisplayManager/Seat%s",
+-                                  seat_name + strlen ("seat"));
+-    GVariant *reply = system_call (SDDM_NAME, path, SDDM_SEAT_IFACE,
+-                                   "SwitchToGreeter", NULL, NULL);
+-    g_free (path);
+-    if (reply == NULL)
+-        return FALSE;
+-    g_variant_unref (reply);
+-    return TRUE;
++    PendingDisplay *pd = data;
++    pd->timeout_source = NULL; /* this source is being removed */
++    g_warning ("transient display creation timed out for seat %s", pd->seat);
++    g_hash_table_remove (pending_display_by_token,
++                         (gpointer) (guintptr) pd->token);
++    pending_display_reply (pd, FALSE, NULL);
++    pending_display_free (pd);
++    return G_SOURCE_REMOVE;
+ }
+ 
+ static void
+@@ -1752,6 +1961,7 @@ factory_method_call (GDBusConnection *conn, const char *sender,
+                      GDBusMethodInvocation *invocation, gpointer user_data)
+ {
+     (void) object_path; (void) interface_name; (void) user_data;
++    (void) conn;
+ 
+     pid_t pid = -1;
+     uid_t uid = (uid_t) -1;
+@@ -1759,6 +1969,7 @@ factory_method_call (GDBusConnection *conn, const char *sender,
+         return_access_denied (invocation, "cannot determine caller credentials");
+         return;
+     }
++    gboolean is_transient = g_strcmp0 (method_name, "CreateTransientDisplay") == 0;
+     if (g_strcmp0 (method_name, "CreateUserDisplay") == 0 ||
+         g_strcmp0 (method_name, "DestroyUserDisplay") == 0) {
+         const char *user = NULL;
+@@ -1769,34 +1980,65 @@ factory_method_call (GDBusConnection *conn, const char *sender,
+             return;
+         }
+         if (g_strcmp0 (method_name, "DestroyUserDisplay") == 0) {
+-            /* SDDM has no per-user display destroy; switching to the
+-             * greeter is the closest supported equivalent and is a
+-             * no-op concern for switch-user flows. */
++            /* Validated no-op (Stage 5 audit): SDDM has no per-user
++             * display destroy and Shell never calls this; destroying
++             * a live greeter mid-authentication would be unsafe. */
+             g_dbus_method_invocation_return_value (invocation, NULL);
+             return;
+         }
++    } else if (!is_transient) {
++        g_dbus_method_invocation_return_error (invocation,
++            G_DBUS_ERROR, G_DBUS_ERROR_UNKNOWN_METHOD, "no such method");
++        return;
+     }
+ 
+     ResolvedSession rs = { 0 };
+     if (!resolve_sender_session (pid, uid, &rs)) {
+         return_access_denied (invocation, "no graphical session for caller");
+-        (void) conn;
+         return;
+     }
+-    gboolean ok = sddm_switch_to_greeter (rs.seat_name);
++    char *seat = g_strdup (rs.seat_name);
+     resolved_session_clear (&rs);
+-    if (!ok) {
+-        g_dbus_method_invocation_return_error (invocation,
+-            G_DBUS_ERROR, G_DBUS_ERROR_FAILED,
+-            "failed to switch to greeter via SDDM");
+-        return;
++
++    /* Dedup in-flight creations per seat (concurrent requests share
++     * one bridge call and one result). */
++    {
++        GHashTableIter iter;
++        gpointer key, val;
++        g_hash_table_iter_init (&iter, pending_display_by_token);
++        while (g_hash_table_iter_next (&iter, &key, &val)) {
++            PendingDisplay *pd = val;
++            if (g_strcmp0 (pd->seat, seat) == 0) {
++                PendingInvocation *pi = g_new0 (PendingInvocation, 1);
++                pi->invocation = invocation;
++                pi->wants_path = is_transient;
++                pd->invocations = g_list_append (pd->invocations, pi);
++                g_free (seat);
++                return;
++            }
++        }
+     }
+-    if (g_strcmp0 (method_name, "CreateTransientDisplay") == 0) {
+-        g_dbus_method_invocation_return_value (
+-            invocation,
+-            g_variant_new ("(o)", "/org/gnome/DisplayManager/Displays/0"));
++
++    PendingDisplay *pd = g_new0 (PendingDisplay, 1);
++    pd->token = next_display_token++;
++    pd->seat = seat;
++    {
++        PendingInvocation *pi = g_new0 (PendingInvocation, 1);
++        pi->invocation = invocation;
++        pi->wants_path = is_transient;
++        pd->invocations = g_list_append (pd->invocations, pi);
++    }
++    g_hash_table_insert (pending_display_by_token,
++                         (gpointer) (guintptr) pd->token, pd);
++    {
++        GSource *src = g_timeout_source_new_seconds (10);
++        g_source_set_callback (src, (GSourceFunc) display_timeout_cb, pd, NULL);
++        pd->timeout_source = attach_source (src);
++    }
++    if (opt.auth.display_create_transient != NULL) {
++        opt.auth.display_create_transient (opt.auth.auth_data, pd->token, seat);
+     } else {
+-        g_dbus_method_invocation_return_value (invocation, NULL);
++        gnome_compat_deliver_display_result (pd->token, FALSE, NULL, seat);
+     }
+ }
+ 
+@@ -1804,6 +2046,40 @@ static const GDBusInterfaceVTable factory_vtable = {
+     .method_call = factory_method_call,
+ };
+ 
++/* Bridge reply for a pending transient-display creation (any thread;
++ * marshalled onto the GLib thread). */
++static gboolean
++display_result_cb (gpointer data)
++{
++    DeliverTask *task = data;
++    PendingDisplay *pd =
++        g_hash_table_lookup (pending_display_by_token,
++                             (gpointer) (guintptr) task->token);
++    if (pd != NULL) {
++        g_hash_table_remove (pending_display_by_token,
++                             (gpointer) (guintptr) task->token);
++        if (task->result == 0 && task->text != NULL && task->message != NULL &&
++            system_conn != NULL)
++            register_display_stub (task->message, task->text);
++        pending_display_reply (pd, task->result == 0, task->text);
++        pending_display_free (pd);
++    }
++    return G_SOURCE_REMOVE;
++}
++
++void
++gnome_compat_deliver_display_result (guint64 token, gboolean success,
++                                     const char *display_path,
++                                     const char *seat_id)
++{
++    DeliverTask *task = g_new0 (DeliverTask, 1);
++    task->token = token;
++    task->kind = 3;
++    task->result = success ? 0 : 1;
++    task->text = g_strdup (display_path);
++    task->message = g_strdup (seat_id);
++    post_deliver_task (task);
++}
+ 
+ /* ------------------------------------------------------------------ */
+ /* Subsystem lifecycle (embedded in the SDDM daemon, GLib thread)     */
+@@ -1928,6 +2204,7 @@ apply_config (const GnomeCompatConfig *config)
          opt.fail_window_sec = config->fail_window_sec;
          opt.rate_window_sec = config->rate_window_sec;
          opt.conversation_timeout_sec = config->conversation_timeout_sec;
@@ -1314,18 +1879,42 @@ index e33c685..6fb4160 100644
      }
      if (opt.runtime_dir == NULL) {
          const char *env = g_getenv ("COMPAT_RUNTIME_DIR");
-@@ -2007,6 +2024,7 @@ gnome_thread_main (gpointer data)
+@@ -2007,6 +2284,10 @@ gnome_thread_main (gpointer data)
                                           array_free_wrapper);
      fail_by_uid = g_hash_table_new_full (NULL, NULL, NULL,
                                           array_free_wrapper);
 +    conv_by_token = g_hash_table_new_full (NULL, NULL, NULL, NULL);
++    pending_display_by_token = g_hash_table_new_full (NULL, NULL, NULL, NULL);
++    display_path_by_seat = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, g_free);
++    display_stub_by_path = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, NULL);
  
      glib_ctx = g_main_context_new ();
      g_main_context_push_thread_default (glib_ctx);
-@@ -2039,6 +2057,10 @@ gnome_thread_main (gpointer data)
+@@ -2039,6 +2320,31 @@ gnome_thread_main (gpointer data)
          factory_reg_id = 0;
          g_clear_object (&system_conn);
      }
++    if (display_stub_by_path != NULL) {
++        GList *paths = g_hash_table_get_keys (display_stub_by_path);
++        for (GList *l = paths; l != NULL; l = l->next)
++            unregister_display_stub (l->data);
++        g_list_free (paths);
++        g_hash_table_destroy (display_stub_by_path);
++        display_stub_by_path = NULL;
++    }
++    if (display_path_by_seat != NULL) {
++        g_hash_table_destroy (display_path_by_seat);
++        display_path_by_seat = NULL;
++    }
++    if (pending_display_by_token != NULL) {
++        GHashTableIter iter;
++        gpointer key, val;
++        g_hash_table_iter_init (&iter, pending_display_by_token);
++        while (g_hash_table_iter_next (&iter, &key, &val))
++            pending_display_free (val);
++        g_hash_table_destroy (pending_display_by_token);
++        pending_display_by_token = NULL;
++    }
 +    if (conv_by_token != NULL) {
 +        g_hash_table_destroy (conv_by_token);
 +        conv_by_token = NULL;
@@ -1333,7 +1922,7 @@ index e33c685..6fb4160 100644
      if (rate_by_uid != NULL) {
          g_hash_table_destroy (rate_by_uid);
          rate_by_uid = NULL;
-@@ -2049,9 +2071,12 @@ gnome_thread_main (gpointer data)
+@@ -2049,9 +2355,12 @@ gnome_thread_main (gpointer data)
      }
      g_main_loop_unref (loop);
      g_atomic_pointer_set (&main_loop, NULL);
@@ -1350,7 +1939,7 @@ index e33c685..6fb4160 100644
  }
  
 diff --git a/src/daemon/gnome/gnome-compat.h b/src/daemon/gnome/gnome-compat.h
-index 1091fc7..47d9afd 100644
+index 1091fc7..ef97760 100644
 --- a/src/daemon/gnome/gnome-compat.h
 +++ b/src/daemon/gnome/gnome-compat.h
 @@ -9,13 +9,18 @@
@@ -1376,7 +1965,7 @@ index 1091fc7..47d9afd 100644
   */
  #pragma once
  
-@@ -23,6 +28,30 @@
+@@ -23,6 +28,33 @@
  extern "C" {
  #endif
  
@@ -1401,13 +1990,16 @@ index 1091fc7..47d9afd 100644
 +    void (*auth_cancel)(void *data, guint64 token);
 +    /* Deliver one prompt answer for the outstanding prompt. */
 +    void (*auth_answer)(void *data, guint64 token, const char *answer);
++    /* Stage 5: ensure a greeter display exists on the given seat
++     * (invoked on the GLib thread; reply via deliver_display_result). */
++    void (*display_create_transient)(void *data, guint64 token, const char *seat_name);
 +    void *auth_data;
 +} GnomeAuthCallbacks;
 +
  typedef struct {
      const char *runtime_dir;          /* NULL: COMPAT_RUNTIME_DIR env or default */
      const char *pam_service_password; /* NULL: COMPAT_PAM_SERVICE_PASSWORD env or default */
-@@ -30,6 +59,7 @@ typedef struct {
+@@ -30,6 +62,7 @@ typedef struct {
      int fail_window_sec;              /* 0: COMPAT_FAIL_WINDOW_SEC env or default */
      int rate_window_sec;              /* 0: COMPAT_RATE_WINDOW_SEC env or default */
      int conversation_timeout_sec;     /* 0: COMPAT_CONVERSATION_TIMEOUT_SEC env or default */
@@ -1415,7 +2007,7 @@ index 1091fc7..47d9afd 100644
  } GnomeCompatConfig;
  
  /* Events: "name-acquired", "name-lost", "channel-opened",
-@@ -48,14 +78,15 @@ GnomeCompat *gnome_compat_start(const GnomeCompatConfig *config,
+@@ -48,14 +81,20 @@ GnomeCompat *gnome_compat_start(const GnomeCompatConfig *config,
                                  GnomeCompatEventCb bridge_cb,
                                  void *bridge_data);
  
@@ -1432,6 +2024,11 @@ index 1091fc7..47d9afd 100644
 +void gnome_compat_deliver_prompt(guint64 token, const char *text, gboolean secret);
 +void gnome_compat_deliver_info(guint64 token, const char *text, gboolean problem);
 +void gnome_compat_deliver_complete(guint64 token, int result, const char *message);
++/* Stage 5: reply to a pending CreateTransientDisplay. success=TRUE
++ * carries the display object path and seat id. Any thread. */
++void gnome_compat_deliver_display_result(guint64 token, gboolean success,
++                                         const char *display_path,
++                                         const char *seat_id);
  
  #ifdef __cplusplus
  }
