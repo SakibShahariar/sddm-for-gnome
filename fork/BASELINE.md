@@ -155,3 +155,16 @@ any code moves.
 - Two-user VM matrix: RESEARCH.md §31.2. Known upstream
   limitation recorded there (autologin-service sessions are not
   matched by SDDM's ReuseSession check after daemon restart).
+
+## Cleanup #5 record (dead self_exe removal)
+
+- Patch1002 (`1002-remove-dead-self-exe.patch`, sha256
+  `a28d58adf87523d271a906606621eab72533ec1e68062b6cf9ccaccaa880db50`):
+  removes the unused `self_exe` field/resolution/failure-path/free
+  from `gnome-compat.c` only. Standalone `src/main.c` self_exe
+  untouched (still used by its worker spawn).
+- Stack pristine → Fedora → 1000 → 1001 → 1002 applies cleanly and
+  reproduces the dev tree byte-identically (`diff -rq` clean).
+- Mock build with Patch1002: **success**; RPM installed in VM,
+  lock/unlock passes, no AVCs; `strings` on the RPM daemon shows
+  no self_exe remnants. Integrated suite 74/74, standalone 73/73.

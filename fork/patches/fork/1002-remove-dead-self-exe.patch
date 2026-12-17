@@ -1,0 +1,39 @@
+diff --git a/src/daemon/gnome/gnome-compat.c b/src/daemon/gnome/gnome-compat.c
+index a990ced..f3ad30c 100644
+--- a/src/daemon/gnome/gnome-compat.c
++++ b/src/daemon/gnome/gnome-compat.c
+@@ -258,7 +258,6 @@ typedef struct {
+ static Options opt;
+ static GDBusConnection *system_conn = NULL;
+ static GMainLoop *main_loop = NULL;
+-static char *self_exe = NULL;
+ static GHashTable *channels_by_session; /* session_id -> Channel* */
+ static GHashTable *conv_by_token;       /* token -> Conversation* */
+ static guint64 next_conv_token = 1;
+@@ -2238,15 +2237,6 @@ gnome_thread_main (gpointer data)
+     (void) data;
+     prctl (PR_SET_NAME, "sddm-gnome-compat");
+ 
+-    GError *error = NULL;
+-    self_exe = g_file_read_link ("/proc/self/exe", &error);
+-    if (self_exe == NULL) {
+-        g_warning ("cannot resolve own executable: %s",
+-                   error ? error->message : "?");
+-        g_clear_error (&error);
+-        return NULL;
+-    }
+-
+     /* Runtime dir for private sockets: traversable (0711) like GDM's. */
+     if (g_mkdir_with_parents (opt.runtime_dir, 0755) < 0) {
+         g_warning ("cannot create runtime dir %s: %s",
+@@ -2400,10 +2390,8 @@ gnome_compat_stop (GnomeCompat *gc)
+     pthread_join (gc->thread, NULL);
+     g_free (opt.runtime_dir);
+     g_free (opt.pam_service_password);
+-    g_free (self_exe);
+     opt.runtime_dir = NULL;
+     opt.pam_service_password = NULL;
+-    self_exe = NULL;
+     bridge_cb_fn = NULL;
+     bridge_cb_data = NULL;
+ }

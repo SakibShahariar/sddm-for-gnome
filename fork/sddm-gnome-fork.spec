@@ -57,6 +57,8 @@ Patch105:       sddm-0.21.0-qt6greeter.patch
 Patch1000:      1000-gnome-compat-channels.patch
 ## fork patches (Stage 4: PAM reauth via sddm-helper/Auth broker)
 Patch1001:      1001-helper-reauth.patch
+## fork patches (cleanup #5: remove dead self_exe state)
+Patch1002:      1002-remove-dead-self-exe.patch
 
 # Shamelessly stolen from gdm
 Source10:       sddm.pam
