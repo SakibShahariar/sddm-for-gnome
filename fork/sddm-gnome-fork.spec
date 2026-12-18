@@ -63,6 +63,8 @@ Patch1002:      1002-remove-dead-self-exe.patch
 Patch1003:      1003-reuse-autologin-service.patch
 ## fork patches (#11: fix fetchAvailableVt STRINGIFY VT detection)
 Patch1004:      1004-fix-vt-stringify.patch
+## fork patches (#13/F1: transient greeters never attempt autologin)
+Patch1005:      1005-transient-greeter-no-autologin.patch
 
 # Shamelessly stolen from gdm
 Source10:       sddm.pam

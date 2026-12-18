@@ -290,3 +290,41 @@ any code moves.
   `Relogin=false`, used to isolate the #11 VT-allocation fix from
   the upstream autologin-on-transient-display interaction filed
   under #9's scope notes).
+
+## F1 record (transient greeters never attempt autologin, issue #13)
+
+- Patch1005 (`1005-transient-greeter-no-autologin.patch`, sha256
+  `d058a5ab5ccd18cf3df1a1da09e3bb6af5b43ea06507f092aa86655bc424187b`):
+  explicit `m_isTransientGreeter` flag on `Display`, set by the two
+  transient-greeter creation paths (`SeatManager::ensureGreeterDisplay`
+  factory path and `SeatManager::switchToGreeter`) via a defaulted
+  `Seat::createDisplay(..., transientGreeter=false)` parameter.
+  `Display::displayServerStarted()` skips the autologin branch for
+  flagged displays, so factory greeters always show the login screen
+  even with `Relogin=true`. Boot/first and post-logout
+  (`Seat::displayStopped` when no displays remain) displays stay
+  unflagged — autologin and Relogin semantics unchanged. No VT,
+  crash-recovery, or factory-completion (#7/#9) changes.
+- Stack pristine → Fedora → 1000–1005 applies cleanly and reproduces
+  the dev tree byte-identically (verified in /tmp, `diff -rq` clean).
+- Mock build with Patch1005: **success** (10m33s build phase; main
+  RPM 632K, daemon sha256 `f48b69f7…` vs `7099e255…` pre-F1).
+  Installed in VM via `rpm -Uvh --force --nosignature`.
+- VM acceptance (Fedora 45, mock-RPM daemon, `Relogin=true` unless
+  noted): (1) reboot → boot autologin session 1; (2) lock → factory
+  greeter on tty2 renders as a usable login screen, journal shows
+  only the `sddm-greeter` session opening — **no** second
+  `sddm-autologin` session attempt (pre-fix this crashed a second
+  gnome-session and stranded a black screen); (3) user2 login at the
+  transient greeter (new session, own VT); (4) switch back → original
+  session id reused + unlocked; (5) logout of the autologin session →
+  normal display autologins again (new session id, same second in
+  journal); (6) `Relogin=false`: password login at greeter, switch,
+  and reuse all work (config restored to `Relogin=true` after);
+  (7) reuse intact for both services — `sddm-autologin` sessions
+  (ids 1, 8) and `sddm` sessions (id 11) reactivated by greeter login
+  with the same logind id. No SELinux AVCs.
+- Suites: standalone 73/73 on host; integrated suite runs in CI on
+  this commit (host has no cmake; nothing installed on the physical
+  host for this). Issue #7 (stranded VT) and #9 (factory
+  success-when-usable) explicitly out of scope and still open.

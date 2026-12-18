@@ -1,0 +1,91 @@
+diff --git a/src/daemon/Display.cpp b/src/daemon/Display.cpp
+index f966d6c..3271739 100644
+--- a/src/daemon/Display.cpp
++++ b/src/daemon/Display.cpp
+@@ -276,7 +276,7 @@ namespace SDDM {
+         // log message
+         qDebug() << "Display server started.";
+ 
+-        if ((daemonApp->first || mainConfig.Autologin.Relogin.get()) &&
++        if (!m_isTransientGreeter && (daemonApp->first || mainConfig.Autologin.Relogin.get()) &&
+             !mainConfig.Autologin.User.get().isEmpty()) {
+             // reset first flag
+             daemonApp->first = false;
+diff --git a/src/daemon/Display.h b/src/daemon/Display.h
+index d77eba4..8a29054 100644
+--- a/src/daemon/Display.h
++++ b/src/daemon/Display.h
+@@ -63,6 +63,10 @@ namespace SDDM {
+         QString sessionType() const;
+         QString reuseSessionId() const { return m_reuseSessionId; }
+ 
++        // Transient (factory/switch-user) greeters must always show the
++        // login screen; they never attempt autologin (issue #13).
++        void setTransientGreeter(bool transientGreeter) { m_isTransientGreeter = transientGreeter; }
++
+         Seat *seat() const;
+         bool isGreeterRunning() const;
+ 
+@@ -97,6 +101,7 @@ namespace SDDM {
+ 
+         bool m_relogin { true };
+         bool m_started { false };
++        bool m_isTransientGreeter { false };
+ 
+         int m_terminalId = 0;
+         int m_sessionTerminalId = 0;
+diff --git a/src/daemon/Seat.cpp b/src/daemon/Seat.cpp
+index 3cfadd4..a0de0dd 100644
+--- a/src/daemon/Seat.cpp
++++ b/src/daemon/Seat.cpp
+@@ -56,13 +56,14 @@ namespace SDDM {
+         return nullptr;
+     }
+ 
+-    void Seat::createDisplay(Display::DisplayServerType serverType) {
++    void Seat::createDisplay(Display::DisplayServerType serverType, bool transientGreeter) {
+         //reload config if needed
+         mainConfig.load();
+ 
+         // create a new display
+         qDebug() << "Adding new display...";
+         Display *display = new Display(this, serverType);
++        display->setTransientGreeter(transientGreeter);
+ 
+         // restart display on stop
+         connect(display, &Display::stopped, this, &Seat::displayStopped);
+diff --git a/src/daemon/Seat.h b/src/daemon/Seat.h
+index 52f458e..f78ad43 100644
+--- a/src/daemon/Seat.h
++++ b/src/daemon/Seat.h
+@@ -34,7 +34,7 @@ namespace SDDM {
+         explicit Seat(const QString &name, QObject *parent = 0);
+ 
+         const QString &name() const;
+-        void createDisplay(Display::DisplayServerType serverType);
++        void createDisplay(Display::DisplayServerType serverType, bool transientGreeter = false);
+         const QVector<Display *> &displays() const;
+         Display *greeterDisplay() const;
+ 
+diff --git a/src/daemon/SeatManager.cpp b/src/daemon/SeatManager.cpp
+index 2f2150d..2962bea 100644
+--- a/src/daemon/SeatManager.cpp
++++ b/src/daemon/SeatManager.cpp
+@@ -167,7 +167,7 @@ namespace SDDM {
+             VirtualTerminal::jumpToVt(greeter->terminalId(), true);
+             return greeter;
+         }
+-        seat->createDisplay(Display::defaultDisplayServerType());
++        seat->createDisplay(Display::defaultDisplayServerType(), true);
+         if (created)
+             *created = true;
+         const QVector<Display *> &displays = seat->displays();
+@@ -180,7 +180,7 @@ namespace SDDM {
+             return;
+ 
+         // switch to greeter
+-        m_seats.value(name)->createDisplay(Display::defaultDisplayServerType());
++        m_seats.value(name)->createDisplay(Display::defaultDisplayServerType(), true);
+     }
+ 
+     // this is a bit hacky, but linux DRM drivers
