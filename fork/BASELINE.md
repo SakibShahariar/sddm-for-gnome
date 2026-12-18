@@ -328,3 +328,50 @@ any code moves.
   this commit (host has no cmake; nothing installed on the physical
   host for this). Issue #7 (stranded VT) and #9 (factory
   success-when-usable) explicitly out of scope and still open.
+
+## Issue #7 record (Wayland greeter crash propagation)
+
+- Patch1006 (`1006-waylandhelper-crash-propagation.patch`, sha256
+  `f144df9b50c8ea09873ea63556aae9ebd5c8356dbfef62e406ab06f4bf22d280`):
+  `WaylandHelper` gains explicit intentional-stop tracking
+  (`m_stopping`, set first in `stop()` before any `waitForFinished`
+  nested event-loop processing). Unexpected compositor exit (any
+  status while not stopping) and unexpected greeter exit (nonzero or
+  crash while not stopping) now exit `HELPER_SESSION_ERROR` instead
+  of `quit()`/0, so `HelperApp` reports session failure,
+  `Greeter::onHelperFinished` emits `failed()`, and
+  `Display::stop()` → `Seat::displayStopped()` runs VT recovery.
+  Clean greeter exit (normal post-login path) keeps `quit()`/0
+  success; intentional teardown (guarded by `m_stopping`) never
+  misclassifies. Investigation showed this signaling swallow — not
+  `terminalId()` selection — was the operative defect: all crash
+  paths except starter-kill previously exited 0/`OTHER` and were
+  ignored, leaving a stale display in `Seat::m_displays` (also the
+  audit F3 logout-poisoning mechanism). `terminalId()`,
+  session-VT bookkeeping, `displayStopped()`, `jumpToVt`, X11, and
+  #9 factory readiness deliberately untouched.
+- Stack pristine → Fedora → 1000–1006 applies cleanly and reproduces
+  the dev tree byte-identically (verified in /tmp, `diff -rq` clean).
+- Mock build with Patch1006: **success** (main RPM 632K;
+  `sddm-helper-start-wayland` sha256 `106e3d40…`). Installed in VM
+  via `rpm -Uvh --force --nosignature`.
+- VM acceptance (mock-RPM daemon; every kill with PIDs, VT
+  before/after, logind state, and journal `exited with 2` recorded):
+  simultaneous weston+greeter kill → auto-return to surviving VT
+  with boot-autologin, fresh-login sole, reuse-sole, user2, and
+  multi-display (last-display) survivors; weston-only and
+  greeter-only kills → same recovery; starter-kill unchanged;
+  sessions alive+locked after every crash, unlock succeeds after;
+  clean greeter exit at password login does **not** terminate the
+  new session (helper alive minutes later, no `exited with 2`);
+  logout of last session after crash recoveries creates a fresh
+  greeter (F3 fixed); `Relogin=true` logout→autologin and Patch1005
+  transient-greeter behavior intact; Patch1004 VT allocation
+  intact (greeter gets lowest free VT throughout). One unlock
+  attempt received a garbled password from the QMP harness and was
+  correctly rejected by PAM; retry unlocked. No SELinux AVCs,
+  Enforcing throughout.
+- Suites: standalone 73/73 on host (one transient timing flake on
+  first run, green on re-run; standalone code untouched); integrated
+  suite in CI on this commit. Helper-only-kill orphan behavior
+  (audit R2) explicitly out of scope, unchanged.

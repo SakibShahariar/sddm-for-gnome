@@ -65,6 +65,8 @@ Patch1003:      1003-reuse-autologin-service.patch
 Patch1004:      1004-fix-vt-stringify.patch
 ## fork patches (#13/F1: transient greeters never attempt autologin)
 Patch1005:      1005-transient-greeter-no-autologin.patch
+## fork patches (#7: propagate Wayland greeter/compositor crashes as HELPER_SESSION_ERROR)
+Patch1006:      1006-waylandhelper-crash-propagation.patch
 
 # Shamelessly stolen from gdm
 Source10:       sddm.pam
