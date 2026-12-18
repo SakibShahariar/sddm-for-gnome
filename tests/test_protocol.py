@@ -436,6 +436,80 @@ def main():
         ok = pump_until(lambda: "SWITCH_GREETER" in h.log_text(), timeout=5)
         check("SDDM SwitchToGreeter invoked", ok)
 
+        # --- Issue #9: factory completion semantics (integrated) ---
+        # Failure propagates as a D-Bus error.
+        h.start_daemon("permit", {"COMPAT_TEST_DISPLAY_MODE": "fail"})
+        err = expect_error(lambda: c.call(
+            "org.gnome.DisplayManager", FACTORY_PATH, FACTORY,
+            "CreateTransientDisplay", None, GLib.VariantType("(o)")))
+        check("CreateTransientDisplay failure propagates", err is not None,
+              f"err={err}")
+
+        # Timeout, then a late completion must not reply or register a stub.
+        h.start_daemon("permit", {"COMPAT_TEST_DISPLAY_MODE": "late",
+                                  "COMPAT_DISPLAY_TIMEOUT_SEC": "1"})
+        err = expect_error(lambda: c.call(
+            "org.gnome.DisplayManager", FACTORY_PATH, FACTORY,
+            "CreateTransientDisplay", None, GLib.VariantType("(o)")))
+        check("CreateTransientDisplay times out", err is not None, f"err={err}")
+        time.sleep(1.2)  # late success would fire at 1.5 s
+        err = expect_error(lambda: c.call(
+            "org.gnome.DisplayManager",
+            "/org/gnome/DisplayManager/Displays/seat0_test",
+            "org.gnome.DisplayManager.Display", "GetId", None,
+            GLib.VariantType("(s)")))
+        check("no display stub after timeout", err is not None, f"err={err}")
+
+        # Concurrent callers share one creation and one path.
+        h.start_daemon("permit", {"COMPAT_TEST_DISPLAY_MODE": "slow"})
+        h.clear_log()
+        import threading
+        oc = Client(Gio.bus_get_sync(Gio.BusType.SYSTEM, None))
+        shared = []
+
+        def _factory_call(client):
+            shared.append(client.call(
+                "org.gnome.DisplayManager", FACTORY_PATH, FACTORY,
+                "CreateTransientDisplay", None,
+                GLib.VariantType("(o)")).unpack()[0])
+
+        th = threading.Thread(target=_factory_call, args=(oc,))
+        th.start()
+        time.sleep(0.2)
+        first = c.call("org.gnome.DisplayManager", FACTORY_PATH, FACTORY,
+                       "CreateTransientDisplay", None,
+                       GLib.VariantType("(o)")).unpack()[0]
+        th.join()
+        check("concurrent factory callers share one display",
+              len(shared) == 1 and shared[0] == first, f"{first} {shared}")
+        check("concurrent factory callers share one creation",
+              h.log_text().count("SWITCH_GREETER") == 1,
+              h.log_text()[-120:])
+
+        # A vanished caller cancels its pending factory request.
+        h.start_daemon("permit", {"COMPAT_TEST_DISPLAY_MODE": "never"})
+        bridge_log = f"{h.tmp}/bridge.log"
+        open(bridge_log, "w").close()
+        vanish_code = (
+            "import gi,time\n"
+            "gi.require_version('Gio','2.0')\n"
+            "from gi.repository import Gio,GLib\n"
+            "c=Gio.bus_get_sync(Gio.BusType.SYSTEM,None)\n"
+            "c.call('org.gnome.DisplayManager',"
+            "'/org/gnome/DisplayManager/LocalDisplayFactory',"
+            "'org.gnome.DisplayManager.LocalDisplayFactory',"
+            "'CreateTransientDisplay',None,GLib.VariantType('(o)'),"
+            "Gio.DBusCallFlags.NONE,-1,None,lambda *a: None)\n"
+            "time.sleep(0.3)\n"
+        )
+        subprocess.run([sys.executable, "-c", vanish_code],
+                       check=False, timeout=15)
+        time.sleep(1.0)
+        blog = (open(bridge_log, encoding="utf-8").read()
+                if os.path.exists(bridge_log) else "")
+        check("vanished caller cancels factory request",
+              "CANCEL" in blog, blog[-120:])
+
         # OpenSession already covered; deny daemon: wrong password path.
         # Short failure window so the cross-channel rate-limit recovery
         # path can be exercised without waiting 120 s.

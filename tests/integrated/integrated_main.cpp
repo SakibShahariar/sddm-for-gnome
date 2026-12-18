@@ -19,11 +19,13 @@
 #include <QCoreApplication>
 #include <QDBusConnection>
 #include <QDBusInterface>
+#include <QDBusMessage>
 #include <QDebug>
 #include <QFile>
 #include <QMetaObject>
 #include <QTextStream>
 #include <QThread>
+#include <QTimer>
 
 #include <csignal>
 #include <cstdio>
@@ -51,20 +53,65 @@ public slots:
 };
 
 // Test override: no SeatManager in the harness — drive the fake
-// SDDM Seat on the private bus (logs SWITCH_GREETER for the suite).
+// SDDM Seat on the private bus (logs SWITCH_GREETER for the suite)
+// and model asynchronous started/failed outcomes. Modes via
+// COMPAT_TEST_DISPLAY_MODE: ok (default, 50 ms), slow (1200 ms),
+// late (1500 ms), fail (immediate failure), never.
+static void logBridgeLine(const QString &line)
+{
+    if (const char *logPath = getenv("COMPAT_BRIDGE_LOG")) {
+        QFile f(QString::fromLocal8Bit(logPath));
+        if (f.open(QIODevice::Append | QIODevice::Text)) {
+            QTextStream ts(&f);
+            ts << line << Qt::endl;
+        }
+    }
+}
+
 class TestBridge : public SDDM::GnomeCompatBridge {
 protected:
-    bool ensureGreeterDisplay(const QString &seatName, QString *displayPath) override
+    GreeterRequestResult requestGreeterDisplay(const QString &seatName,
+                                               quint64 token,
+                                               QString *displayPath) override
     {
+        Q_UNUSED(displayPath);
         QString seatPath = QStringLiteral("/org/freedesktop/DisplayManager/Seat");
         if (seatName.startsWith(QLatin1String("seat")))
             seatPath += seatName.mid(4);
         QDBusInterface seatIface(QStringLiteral("org.freedesktop.DisplayManager"), seatPath,
                                  QStringLiteral("org.freedesktop.DisplayManager.Seat"),
                                  QDBusConnection::systemBus());
-        seatIface.call(QStringLiteral("SwitchToGreeter"));
-        *displayPath = QStringLiteral("/org/gnome/DisplayManager/Displays/%1_test").arg(seatName);
-        return true;
+        logBridgeLine(QStringLiteral("REQUEST %1 %2").arg(token).arg(seatName));
+        const QDBusMessage reply = seatIface.call(QStringLiteral("SwitchToGreeter"));
+        logBridgeLine(QStringLiteral("SEAT_REPLY %1 %2").arg(token).arg(reply.type()));
+        const QString mode = qEnvironmentVariable("COMPAT_TEST_DISPLAY_MODE",
+                                                  QStringLiteral("ok"));
+
+        if (reply.type() == QDBusMessage::ErrorMessage || mode == QLatin1String("fail")) {
+            QTimer::singleShot(0, this, [this, token] {
+                completeDisplayRequest(token, false, QString());
+            });
+            return GreeterRequestPending;
+        }
+        if (mode == QLatin1String("never"))
+            return GreeterRequestPending;
+
+        const int delayMs = mode == QLatin1String("slow") ? 1200
+                          : mode == QLatin1String("late") ? 1500 : 50;
+        const QString path =
+            QStringLiteral("/org/gnome/DisplayManager/Displays/%1_test").arg(seatName);
+        QTimer::singleShot(delayMs, this, [this, token, path] {
+            logBridgeLine(QStringLiteral("TIMER %1").arg(token));
+            completeDisplayRequest(token, true, path);
+        });
+        return GreeterRequestPending;
+    }
+
+    void cancelGreeterDisplay(const QString &seatName, quint64 token) override
+    {
+        Q_UNUSED(seatName);
+        // Observable cancellation for the suite (the harness has no Seat).
+        logBridgeLine(QStringLiteral("CANCEL %1").arg(token));
     }
 };
 

@@ -67,6 +67,8 @@ Patch1004:      1004-fix-vt-stringify.patch
 Patch1005:      1005-transient-greeter-no-autologin.patch
 ## fork patches (#7: propagate Wayland greeter/compositor crashes as HELPER_SESSION_ERROR)
 Patch1006:      1006-waylandhelper-crash-propagation.patch
+## fork patches (#9: report factory success only when the greeter is usable)
+Patch1007:      1007-factory-display-readiness.patch
 
 # Shamelessly stolen from gdm
 Source10:       sddm.pam

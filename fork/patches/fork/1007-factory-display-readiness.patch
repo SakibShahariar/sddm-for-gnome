@@ -1,0 +1,972 @@
+diff --git a/src/daemon/Display.cpp b/src/daemon/Display.cpp
+index 3271739..c775ec0 100644
+--- a/src/daemon/Display.cpp
++++ b/src/daemon/Display.cpp
+@@ -154,6 +154,15 @@ namespace SDDM {
+         connect(this, &Display::loginSucceeded, m_socketServer, &SocketServer::loginSucceeded);
+ 
+         connect(m_greeter, &Greeter::failed, this, &Display::stop);
++        connect(m_greeter, &Greeter::startFailed, this, &Display::greeterStartFailed);
++        // The greeter UI is usable once it has connected to our socket
++        // server (GreeterProxy sends GreeterMessages::Connect at startup).
++        connect(m_socketServer, &SocketServer::connected, this, [this] {
++            if (!m_greeterConnected) {
++                m_greeterConnected = true;
++                emit greeterConnected();
++            }
++        });
+         connect(m_greeter, &Greeter::ttyFailed, this, [this] {
+             ++s_ttyFailures;
+             if (s_ttyFailures > 5) {
+diff --git a/src/daemon/Display.h b/src/daemon/Display.h
+index 8a29054..68e646b 100644
+--- a/src/daemon/Display.h
++++ b/src/daemon/Display.h
+@@ -69,6 +69,8 @@ namespace SDDM {
+ 
+         Seat *seat() const;
+         bool isGreeterRunning() const;
++        // True once the greeter UI connected to the socket server.
++        bool isGreeterConnected() const { return m_greeterConnected; }
+ 
+     public slots:
+         bool start();
+@@ -83,6 +85,11 @@ namespace SDDM {
+     signals:
+         void stopped();
+         void displayServerFailed();
++        // Greeter UI is up (SocketServer::connected delivered).
++        void greeterConnected();
++        // Greeter helper failed to authenticate/start (HELPER_AUTH_ERROR).
++        // Only factory flows consume this; normal greeters are unaffected.
++        void greeterStartFailed();
+ 
+         void loginFailed(QLocalSocket *socket);
+         void loginSucceeded(QLocalSocket *socket);
+@@ -102,6 +109,7 @@ namespace SDDM {
+         bool m_relogin { true };
+         bool m_started { false };
+         bool m_isTransientGreeter { false };
++        bool m_greeterConnected { false };
+ 
+         int m_terminalId = 0;
+         int m_sessionTerminalId = 0;
+diff --git a/src/daemon/GnomeCompatBridge.cpp b/src/daemon/GnomeCompatBridge.cpp
+index b85a993..2899f4e 100644
+--- a/src/daemon/GnomeCompatBridge.cpp
++++ b/src/daemon/GnomeCompatBridge.cpp
+@@ -41,6 +41,11 @@ namespace SDDM {
+     GnomeCompatBridge::~GnomeCompatBridge()
+     {
+         stop();
++        for (const DisplayRequest &request : m_displayRequests) {
++            for (const QMetaObject::Connection &connection : request.connections)
++                disconnect(connection);
++        }
++        m_displayRequests.clear();
+         for (BrokerConv *conv : m_convs) {
+             delete conv->auth;
+             delete conv;
+@@ -92,6 +97,7 @@ namespace SDDM {
+         config.auth.auth_cancel = &GnomeCompatBridge::authCancelCb;
+         config.auth.auth_answer = &GnomeCompatBridge::authAnswerCb;
+         config.auth.display_create_transient = &GnomeCompatBridge::displayCreateCb;
++        config.auth.display_cancel = &GnomeCompatBridge::displayCancelCb;
+         config.auth.auth_data = this;
+         m_handle = gnome_compat_start(&config, &GnomeCompatBridge::bridgeCallback, this);
+         m_started = m_handle != nullptr;
+@@ -208,35 +214,123 @@ namespace SDDM {
+                                   Q_ARG(QString, QString::fromUtf8(seatName)));
+     }
+ 
+-    bool GnomeCompatBridge::ensureGreeterDisplay(const QString &seatName, QString *displayPath)
++    void GnomeCompatBridge::displayCancelCb(void *data, guint64 token)
++    {
++        QMetaObject::invokeMethod(static_cast<QObject *>(data), "cancelTransientDisplay",
++                                  Qt::QueuedConnection, Q_ARG(quint64, token));
++    }
++
++    GnomeCompatBridge::GreeterRequestResult GnomeCompatBridge::requestGreeterDisplay(
++        const QString &seatName, quint64 token, QString *displayPath)
+     {
+ #ifdef COMPAT_TESTING
+         // Test hosts override this hook (no DaemonApp/SeatManager).
+         Q_UNUSED(seatName);
++        Q_UNUSED(token);
+         Q_UNUSED(displayPath);
+-        return false;
++        return GreeterRequestFailed;
+ #else
+         auto *app = qobject_cast<DaemonApp *>(parent());
+         if (!app || !app->seatManager())
+-            return false;
+-        bool created = false;
+-        Display *display = app->seatManager()->ensureGreeterDisplay(seatName, &created);
+-        if (!display)
+-            return false;
+-        *displayPath = QStringLiteral("/org/gnome/DisplayManager/Displays/%1_%2")
+-                           .arg(seatName)
+-                           .arg(display->terminalId());
+-        return true;
++            return GreeterRequestFailed;
++        auto *seatManager = app->seatManager();
++
++        auto entry = m_displayRequests.find(token);
++        if (entry == m_displayRequests.end())
++            return GreeterRequestFailed;
++        entry->connections.append(connect(
++            seatManager, &SeatManager::factoryGreeterReady, this,
++            [this, token](quint64 readyToken, Display *display) {
++                if (readyToken != token)
++                    return;
++                auto it = m_displayRequests.constFind(token);
++                if (it == m_displayRequests.constEnd())
++                    return;
++                completeDisplayRequest(token, true,
++                    QStringLiteral("/org/gnome/DisplayManager/Displays/%1_%2")
++                        .arg(it->seat).arg(display->terminalId()));
++            }));
++        entry->connections.append(connect(
++            seatManager, &SeatManager::factoryGreeterFailed, this,
++            [this, token](quint64 failedToken) {
++                if (failedToken == token)
++                    completeDisplayRequest(token, false, QString());
++            }));
++        Display *display = seatManager->requestGreeterDisplay(seatName, token);
++        if (!m_displayRequests.contains(token))
++            return GreeterRequestFailed; // completed synchronously
++        if (!display) {
++            completeDisplayRequest(token, false, QString());
++            return GreeterRequestFailed;
++        }
++        if (display->isGreeterConnected()) {
++            *displayPath = QStringLiteral("/org/gnome/DisplayManager/Displays/%1_%2")
++                               .arg(seatName).arg(display->terminalId());
++            return GreeterRequestReady;
++        }
++        return GreeterRequestPending;
++#endif
++    }
++
++    void GnomeCompatBridge::cancelGreeterDisplay(const QString &seatName, quint64 token)
++    {
++#ifdef COMPAT_TESTING
++        Q_UNUSED(seatName);
++        Q_UNUSED(token);
++#else
++        auto *app = qobject_cast<DaemonApp *>(parent());
++        if (app && app->seatManager())
++            app->seatManager()->cancelFactoryRequest(seatName, token);
+ #endif
+     }
+ 
++    void GnomeCompatBridge::completeDisplayRequest(quint64 token, bool success,
++                                                   const QString &displayPath)
++    {
++        auto it = m_displayRequests.find(token);
++        if (it == m_displayRequests.end()) {
++            qDebug() << "DISPLAY late result ignored token=" << token
++                     << "success=" << success;
++            return;
++        }
++        const QString seat = it->seat;
++        for (const QMetaObject::Connection &connection : it->connections)
++            disconnect(connection);
++        m_displayRequests.erase(it);
++        gnome_compat_deliver_display_result(
++            token, success ? TRUE : FALSE,
++            success ? displayPath.toUtf8().constData() : nullptr,
++            seat.toUtf8().constData());
++    }
++
+     void GnomeCompatBridge::createTransientDisplay(quint64 token, const QString &seatName)
+     {
++        if (m_displayRequests.contains(token))
++            return;
++        // The entry exists before the hook runs so a synchronous failure
++        // signal (or a test double's timer) always finds it.
++        m_displayRequests.insert(token, DisplayRequest{seatName, {}});
+         QString displayPath;
+-        bool ok = ensureGreeterDisplay(seatName, &displayPath);
+-        gnome_compat_deliver_display_result(token, ok ? TRUE : FALSE,
+-                                            ok ? displayPath.toUtf8().constData() : nullptr,
+-                                            seatName.toUtf8().constData());
++        const GreeterRequestResult result =
++            requestGreeterDisplay(seatName, token, &displayPath);
++        if (!m_displayRequests.contains(token))
++            return; // completed synchronously
++        if (result == GreeterRequestReady)
++            completeDisplayRequest(token, true, displayPath);
++        else if (result == GreeterRequestFailed)
++            completeDisplayRequest(token, false, QString());
++    }
++
++    void GnomeCompatBridge::cancelTransientDisplay(quint64 token)
++    {
++        auto it = m_displayRequests.find(token);
++        if (it == m_displayRequests.end())
++            return;
++        const QString seat = it->seat;
++        for (const QMetaObject::Connection &connection : it->connections)
++            disconnect(connection);
++        m_displayRequests.erase(it);
++        cancelGreeterDisplay(seat, token);
+     }
+ 
+     void GnomeCompatBridge::deliverAnswer(quint64 token, const QString &answer)
+diff --git a/src/daemon/GnomeCompatBridge.h b/src/daemon/GnomeCompatBridge.h
+index afa060f..33074a2 100644
+--- a/src/daemon/GnomeCompatBridge.h
++++ b/src/daemon/GnomeCompatBridge.h
+@@ -18,6 +18,7 @@
+ 
+ #include <QObject>
+ #include <QHash>
++#include <QVector>
+ 
+ #include "gnome/gnome-compat.h"
+ 
+@@ -49,16 +50,32 @@ namespace SDDM {
+         void cancelAuth(quint64 token);
+         void deliverAnswer(quint64 token, const QString &answer);
+         void createTransientDisplay(quint64 token, const QString &seatName);
++        void cancelTransientDisplay(quint64 token);
+ 
+     protected:
+-        // Stage 5 hook: production uses DaemonApp's SeatManager;
+-        // the integrated test host overrides this. Sets *displayPath
+-        // on success.
+-        virtual bool ensureGreeterDisplay(const QString &seatName,
+-                                          QString *displayPath);
++        enum GreeterRequestResult {
++            GreeterRequestFailed,
++            GreeterRequestPending,
++            GreeterRequestReady
++        };
++        // Issue #9 hooks: production uses DaemonApp's SeatManager; the
++        // integrated test host overrides both. request* returns Ready
++        // with *displayPath set, Pending (completion arrives later via
++        // the SeatManager signals), or Failed.
++        virtual GreeterRequestResult requestGreeterDisplay(
++            const QString &seatName, quint64 token, QString *displayPath);
++        virtual void cancelGreeterDisplay(const QString &seatName,
++                                          quint64 token);
++        // Delivers exactly one outcome for token (late calls are ignored).
++        void completeDisplayRequest(quint64 token, bool success,
++                                    const QString &displayPath);
+ 
+     private:
+         struct BrokerConv;
++        struct DisplayRequest {
++            QString seat;
++            QVector<QMetaObject::Connection> connections;
++        };
+         static void bridgeCallback(void *data, const char *event, long peerPid);
+         static void authCreateCb(void *data, guint64 token, const char *wireService,
+                                  const char *pamService, const char *username,
+@@ -66,9 +83,11 @@ namespace SDDM {
+         static void authCancelCb(void *data, guint64 token);
+         static void authAnswerCb(void *data, guint64 token, const char *answer);
+         static void displayCreateCb(void *data, guint64 token, const char *seatName);
++        static void displayCancelCb(void *data, guint64 token);
+         void presentNextPrompt(BrokerConv *conv);
+         void finishConversation(BrokerConv *conv, int result, const QString &message);
+         QHash<quint64, BrokerConv *> m_convs;
++        QHash<quint64, DisplayRequest> m_displayRequests;
+         GnomeCompat *m_handle { nullptr };
+         bool m_started { false };
+     };
+diff --git a/src/daemon/Greeter.cpp b/src/daemon/Greeter.cpp
+index 5a956b6..9cda75b 100644
+--- a/src/daemon/Greeter.cpp
++++ b/src/daemon/Greeter.cpp
+@@ -328,6 +328,8 @@ namespace SDDM {
+             Q_EMIT ttyFailed();
+         } else if (status == Auth::HELPER_SESSION_ERROR) {
+             Q_EMIT failed();
++        } else if (status == Auth::HELPER_AUTH_ERROR) {
++            Q_EMIT startFailed();
+         }
+     }
+ 
+diff --git a/src/daemon/Greeter.h b/src/daemon/Greeter.h
+index 8cc996d..71455f0 100644
+--- a/src/daemon/Greeter.h
++++ b/src/daemon/Greeter.h
+@@ -64,6 +64,8 @@ namespace SDDM {
+         void ttyFailed();
+         void failed();
+         void displayServerFailed();
++        // HELPER_AUTH_ERROR: greeter PAM/start failure (no session).
++        void startFailed();
+ 
+     private:
+         bool m_started { false };
+diff --git a/src/daemon/Seat.cpp b/src/daemon/Seat.cpp
+index a0de0dd..9dc8c1c 100644
+--- a/src/daemon/Seat.cpp
++++ b/src/daemon/Seat.cpp
+@@ -37,6 +37,13 @@
+ 
+ namespace SDDM {
+     Seat::Seat(const QString &name, QObject *parent) : QObject(parent), m_name(name) {
++        // Retry exhaustion is only actionable for the active factory
++        // request; normal displays keep the existing log-and-give-up
++        // behavior (no new retry loop).
++        connect(this, &Seat::displayRetryExhausted, this, [this](Display *display) {
++            if (m_factoryToken != 0 && display == m_requestedDisplay)
++                displayGreeterFailed(display);
++        });
+         createDisplay(Display::defaultDisplayServerType());
+     }
+ 
+@@ -67,7 +74,14 @@ namespace SDDM {
+ 
+         // restart display on stop
+         connect(display, &Display::stopped, this, &Seat::displayStopped);
++        connect(display, &Display::greeterConnected, this, [this, display] {
++            displayGreeterConnected(display);
++        });
++        connect(display, &Display::greeterStartFailed, this, [this, display] {
++            displayGreeterFailed(display);
++        });
+         connect(display, &Display::displayServerFailed, this, [this, display] {
++            const bool factory = (m_factoryToken != 0 && display == m_requestedDisplay);
+             removeDisplay(display);
+ 
+             // If we failed to create a display with wayland or rootful x11, try with
+@@ -75,10 +89,18 @@ namespace SDDM {
+             // since the alternative is a black screen
+             if (display->displayServerType() != Display::X11UserDisplayServerType) {
+                 qWarning() << "Failed to launch the display server, falling back to DisplayServer=x11-user";
+-                createDisplay(Display::X11UserDisplayServerType);
+-            } else if (m_displays.isEmpty()) {
+-                qWarning() << "Failed to launch a DisplayServer=x11-user session, aborting";
+-                QCoreApplication::instance()->exit(12);
++                // A replacement created while a factory request is pending
++                // inherits its transient semantics (no autologin).
++                createDisplay(Display::X11UserDisplayServerType, m_factoryToken != 0);
++                if (factory && !m_displays.isEmpty())
++                    m_requestedDisplay = m_displays.last();
++            } else {
++                if (factory)
++                    displayGreeterFailed(display);
++                if (m_displays.isEmpty()) {
++                    qWarning() << "Failed to launch a DisplayServer=x11-user session, aborting";
++                    QCoreApplication::instance()->exit(12);
++                }
+             }
+         });
+ 
+@@ -100,6 +122,7 @@ namespace SDDM {
+ 
+         if(tryNr >= 3) {
+             qCritical() << "Could not start Display server on vt" << display->terminalId();
++            Q_EMIT displayRetryExhausted(display);
+             return;
+         }
+ 
+@@ -133,25 +156,112 @@ namespace SDDM {
+             nextVt = QStringView(sessionIface.tTY()).mid(3).toInt(); // we need to convert ttyN to N
+         }
+ 
++        const bool factory = (m_factoryToken != 0 && display == m_requestedDisplay);
++
+         // remove display
+         removeDisplay(display);
+ 
+         // restart otherwise
+         if (m_displays.isEmpty()) {
+-            createDisplay(Display::defaultDisplayServerType());
+-        }
+-        // If there is still a session running on some display,
+-        // switch to last display in display vector.
+-        // Set vt_auto to true, so let the kernel handle the
+-        // vt switch automatically (VT_AUTO).
+-        else if (!nextVt) {
+-            int disp = m_displays.last()->terminalId();
+-            if (disp != -1)
+-                nextVt = disp;
++            // Existing replacement path; a factory-owned replacement
++            // inherits the transient semantics of the request.
++            createDisplay(Display::defaultDisplayServerType(), factory);
++            if (factory)
++                m_requestedDisplay = m_displays.isEmpty() ? nullptr : m_displays.last();
++        } else {
++            if (factory)
++                displayGreeterFailed(display);
++            // If there is still a session running on some display,
++            // switch to last display in display vector.
++            // Set vt_auto to true, so let the kernel handle the
++            // vt switch automatically (VT_AUTO).
++            if (!nextVt) {
++                int disp = m_displays.last()->terminalId();
++                if (disp != -1)
++                    nextVt = disp;
++            }
+         }
+ 
+         if (nextVt) {
+             VirtualTerminal::jumpToVt(*nextVt, true);
+         }
+     }
++
++    Display *Seat::requestFactoryGreeter(quint64 token) {
++        if (m_factoryToken != 0 && m_factoryToken != token) {
++            const quint64 previous = m_factoryToken;
++            m_factoryToken = 0;
++            m_requestedDisplay = nullptr;
++            Q_EMIT factoryGreeterFailed(previous);
++        }
++        m_factoryToken = token;
++
++        if (Display *greeter = greeterDisplay()) {
++            if (greeter->isGreeterConnected()) {
++                // Keep the Stage 5 dedup VT activation behavior.
++                VirtualTerminal::jumpToVt(greeter->terminalId(), true);
++                m_factoryToken = 0;
++                m_requestedDisplay = nullptr;
++                return greeter;
++            }
++            m_requestedDisplay = greeter;
++            return greeter;
++        }
++
++        createDisplay(Display::defaultDisplayServerType(), true);
++        m_requestedDisplay = m_displays.isEmpty() ? nullptr : m_displays.last();
++        if (!m_requestedDisplay) {
++            const quint64 failed = m_factoryToken;
++            m_factoryToken = 0;
++            Q_EMIT factoryGreeterFailed(failed);
++        }
++        return m_requestedDisplay;
++    }
++
++    void Seat::cancelFactoryRequest(quint64 token) {
++        if (m_factoryToken != token)
++            return;
++        // First Qt handler wins: this cancellation is terminal for the
++        // token. A queued greeterConnected from here on is ignored.
++        m_factoryToken = 0;
++        Display *display = m_requestedDisplay;
++        m_requestedDisplay = nullptr;
++        if (!display || display->isGreeterConnected())
++            return; // a usable greeter is adopted, never destroyed
++        removeDisplay(display);
++        if (m_displays.isEmpty())
++            createDisplay(Display::defaultDisplayServerType());
++        else
++            VirtualTerminal::jumpToVt(m_displays.last()->terminalId(), true);
++    }
++
++    void Seat::displayGreeterConnected(Display *display) {
++        if (m_factoryToken == 0 || display != m_requestedDisplay)
++            return;
++        const quint64 token = m_factoryToken;
++        m_factoryToken = 0;
++        m_requestedDisplay = nullptr;
++        Q_EMIT factoryGreeterReady(token, display);
++    }
++
++    void Seat::displayGreeterFailed(Display *display) {
++        if (m_factoryToken == 0 || display != m_requestedDisplay)
++            return;
++        const quint64 token = m_factoryToken;
++        m_factoryToken = 0;
++        m_requestedDisplay = nullptr;
++        Q_EMIT factoryGreeterFailed(token);
++
++        // A factory-owned display that failed before ever becoming usable
++        // must not linger as an untracked black VT (retry exhaustion,
++        // greeter auth failure). displayStopped already removed it when
++        // this is called from there (contains() == false).
++        if (m_displays.contains(display) && !display->isGreeterConnected()) {
++            removeDisplay(display);
++            if (m_displays.isEmpty())
++                createDisplay(Display::defaultDisplayServerType());
++            else
++                VirtualTerminal::jumpToVt(m_displays.last()->terminalId(), true);
++        }
++    }
+ }
+diff --git a/src/daemon/Seat.h b/src/daemon/Seat.h
+index f78ad43..abc1469 100644
+--- a/src/daemon/Seat.h
++++ b/src/daemon/Seat.h
+@@ -21,6 +21,7 @@
+ #define SDDM_SEAT_H
+ 
+ #include <QObject>
++#include <QPointer>
+ #include <QVector>
+ #include "Display.h"
+ 
+@@ -38,6 +39,17 @@ namespace SDDM {
+         const QVector<Display *> &displays() const;
+         Display *greeterDisplay() const;
+ 
++        // Issue #9: factory request ownership. Returns the display that
++        // will serve the request (already usable or starting), or
++        // nullptr when the seat cannot serve it.
++        Display *requestFactoryGreeter(quint64 token);
++        void cancelFactoryRequest(quint64 token);
++
++    Q_SIGNALS:
++        void factoryGreeterReady(quint64 token, Display *display);
++        void factoryGreeterFailed(quint64 token);
++        void displayRetryExhausted(Display *display);
++
+     public slots:
+         void removeDisplay(SDDM::Display* display);
+ 
+@@ -46,10 +58,17 @@ namespace SDDM {
+ 
+     private:
+         void startDisplay(SDDM::Display *display, int tryNr = 1);
++        void displayGreeterConnected(Display *display);
++        void displayGreeterFailed(Display *display);
+ 
+         QString m_name;
+ 
+         QVector<Display *> m_displays;
++
++        // Active factory request (0 = none). The requested display is the
++        // only display allowed to complete it; it follows replacements.
++        quint64 m_factoryToken { 0 };
++        QPointer<Display> m_requestedDisplay;
+     };
+ }
+ 
+diff --git a/src/daemon/SeatManager.cpp b/src/daemon/SeatManager.cpp
+index 2962bea..857262a 100644
+--- a/src/daemon/SeatManager.cpp
++++ b/src/daemon/SeatManager.cpp
+@@ -126,6 +126,8 @@ namespace SDDM {
+     void SeatManager::createSeat(const QString &name) {
+         // create a seat
+         Seat *seat = new Seat(name, this);
++        connect(seat, &Seat::factoryGreeterReady, this, &SeatManager::factoryGreeterReady);
++        connect(seat, &Seat::factoryGreeterFailed, this, &SeatManager::factoryGreeterFailed);
+ 
+         // add to the list
+         m_seats.insert(name, seat);
+@@ -153,25 +155,16 @@ namespace SDDM {
+         return m_seats.value(name, nullptr);
+     }
+ 
+-    Display *SeatManager::ensureGreeterDisplay(const QString &name, bool *created) {
++    Display *SeatManager::requestGreeterDisplay(const QString &name, quint64 token) {
+         Seat *seat = m_seats.value(name, nullptr);
+         if (seat == nullptr)
+             return nullptr;
+-        if (Display *greeter = seat->greeterDisplay()) {
+-            if (created)
+-                *created = false;
+-            // Dedup hit (e.g. libgdm's logind activation fell back to
+-            // the factory): explicitly activate the greeter VT so
+-            // CreateTransientDisplay always ends with the greeter in
+-            // front, matching GDM's create-then-show semantics.
+-            VirtualTerminal::jumpToVt(greeter->terminalId(), true);
+-            return greeter;
+-        }
+-        seat->createDisplay(Display::defaultDisplayServerType(), true);
+-        if (created)
+-            *created = true;
+-        const QVector<Display *> &displays = seat->displays();
+-        return displays.isEmpty() ? nullptr : displays.last();
++        return seat->requestFactoryGreeter(token);
++    }
++
++    void SeatManager::cancelFactoryRequest(const QString &name, quint64 token) {
++        if (Seat *seat = m_seats.value(name, nullptr))
++            seat->cancelFactoryRequest(token);
+     }
+ 
+     void SeatManager::switchToGreeter(const QString &name) {
+diff --git a/src/daemon/SeatManager.h b/src/daemon/SeatManager.h
+index 0384c66..42e2694 100644
+--- a/src/daemon/SeatManager.h
++++ b/src/daemon/SeatManager.h
+@@ -39,14 +39,17 @@ namespace SDDM {
+         void removeSeat(const QString &name);
+         void switchToGreeter(const QString &seat);
+         Seat *seat(const QString &name) const;
+-        // Stage 5: return the seat's running greeter display, or
+-        // create exactly one. Sets *created when a new display was
+-        // made. Returns nullptr when the seat does not exist.
+-        Display *ensureGreeterDisplay(const QString &name, bool *created = nullptr);
++        // Issue #9: start/wait for a greeter serving a factory request.
++        // Returns the display that will complete the request, or nullptr
++        // when the seat does not exist.
++        Display *requestGreeterDisplay(const QString &name, quint64 token);
++        void cancelFactoryRequest(const QString &name, quint64 token);
+ 
+     Q_SIGNALS:
+         void seatCreated(const QString &name);
+         void seatRemoved(const QString &name);
++        void factoryGreeterReady(quint64 token, Display *display);
++        void factoryGreeterFailed(quint64 token);
+ 
+     private Q_SLOTS:
+         void logindSeatAdded(const QString &name, const QDBusObjectPath &objectPath);
+diff --git a/src/daemon/gnome/gnome-compat.c b/src/daemon/gnome/gnome-compat.c
+index f3ad30c..4e2bc35 100644
+--- a/src/daemon/gnome/gnome-compat.c
++++ b/src/daemon/gnome/gnome-compat.c
+@@ -252,6 +252,7 @@ typedef struct {
+     gint fail_window_sec;
+     gint rate_window_sec;
+     gint conversation_timeout_sec;
++    gint display_timeout_sec;
+     GnomeAuthCallbacks auth;
+ } Options;
+ 
+@@ -1758,6 +1759,8 @@ static const GDBusInterfaceVTable manager_vtable = {
+ typedef struct {
+     GDBusMethodInvocation *invocation;
+     gboolean wants_path; /* CreateTransientDisplay expects (o) reply */
++    char *sender;
++    gboolean replied;
+ } PendingInvocation;
+ 
+ typedef struct {
+@@ -1765,8 +1768,19 @@ typedef struct {
+     char *seat;
+     GList *invocations; /* PendingInvocation* */
+     GSource *timeout_source;
++    gboolean done;
+ } PendingDisplay;
+ 
++/* One D-Bus name watch per factory waiter. Watches are released at
++ * subsystem stop so a queued NameOwnerChanged callback can never use
++ * freed memory. */
++typedef struct {
++    char *sender;
++    guint subscription;
++} VanishWatch;
++
++static GList *vanish_watches = NULL;
++
+ typedef struct {
+     char *seat_id;
+     char *id; /* object path */
+@@ -1907,52 +1921,158 @@ register_display_stub (const char *seat_id, const char *path)
+ }
+ 
+ static void
+-pending_display_free (PendingDisplay *pd)
++pending_invocation_free (gpointer data)
++{
++    PendingInvocation *pi = data;
++    g_free (pi->sender);
++    g_free (pi);
++}
++
++/* Completes an invocation exactly once. Returns whether it was
++ * still outstanding. */
++static gboolean
++pending_invocation_reply (PendingInvocation *pi, gboolean ok,
++                          const char *path, const char *message)
++{
++    if (pi->replied)
++        return FALSE;
++    pi->replied = TRUE;
++    if (!ok) {
++        g_dbus_method_invocation_return_error (
++            pi->invocation, G_DBUS_ERROR, G_DBUS_ERROR_FAILED,
++            "%s", message != NULL ? message : "failed to create transient display");
++    } else if (pi->wants_path) {
++        g_dbus_method_invocation_return_value (
++            pi->invocation, g_variant_new ("(o)", path));
++    } else {
++        g_dbus_method_invocation_return_value (pi->invocation, NULL);
++    }
++    pi->invocation = NULL; /* consumed by the reply */
++    return TRUE;
++}
++
++/* Single terminal transition for a pending display (GLib thread). */
++static void
++pending_display_complete (PendingDisplay *pd, gboolean ok, const char *path,
++                          const char *message, gboolean notify_cancel)
+ {
++    if (pd == NULL || pd->done)
++        return;
++    pd->done = TRUE;
++    g_hash_table_remove (pending_display_by_token,
++                         (gpointer) (guintptr) pd->token);
+     if (pd->timeout_source != NULL) {
+         g_source_destroy (pd->timeout_source);
+         pd->timeout_source = NULL;
+     }
+-    for (GList *l = pd->invocations; l != NULL; l = l->next) {
+-        PendingInvocation *pi = l->data;
+-        g_free (pi);
+-    }
+-    g_list_free (pd->invocations);
++    const guint64 token = pd->token;
++    for (GList *l = pd->invocations; l != NULL; l = l->next)
++        pending_invocation_reply (l->data, ok, path, message);
++    g_list_free_full (pd->invocations, pending_invocation_free);
++    pd->invocations = NULL;
++    if (notify_cancel && opt.auth.display_cancel != NULL)
++        opt.auth.display_cancel (opt.auth.auth_data, token);
+     g_free (pd->seat);
+     g_free (pd);
+ }
+ 
+-static void
+-pending_display_reply (PendingDisplay *pd, gboolean ok, const char *path)
+-{
+-    for (GList *l = pd->invocations; l != NULL; l = l->next) {
+-        PendingInvocation *pi = l->data;
+-        if (!ok) {
+-            g_dbus_method_invocation_return_error (
+-                pi->invocation, G_DBUS_ERROR, G_DBUS_ERROR_FAILED,
+-                "failed to create transient display");
+-        } else if (pi->wants_path) {
+-            g_dbus_method_invocation_return_value (
+-                pi->invocation, g_variant_new ("(o)", path));
+-        } else {
+-            g_dbus_method_invocation_return_value (pi->invocation, NULL);
+-        }
+-    }
+-}
+-
+ static gboolean
+ display_timeout_cb (gpointer data)
+ {
+     PendingDisplay *pd = data;
+     pd->timeout_source = NULL; /* this source is being removed */
+     g_warning ("transient display creation timed out for seat %s", pd->seat);
+-    g_hash_table_remove (pending_display_by_token,
+-                         (gpointer) (guintptr) pd->token);
+-    pending_display_reply (pd, FALSE, NULL);
+-    pending_display_free (pd);
++    pending_display_complete (pd, FALSE, NULL, NULL, TRUE);
+     return G_SOURCE_REMOVE;
+ }
+ 
++static gboolean
++caller_name_alive (const char *sender)
++{
++    GError *error = NULL;
++    GVariant *reply = g_dbus_connection_call_sync (
++        system_conn, "org.freedesktop.DBus", "/org/freedesktop/DBus",
++        "org.freedesktop.DBus", "GetNameOwner",
++        g_variant_new ("(s)", sender), G_VARIANT_TYPE ("(s)"),
++        G_DBUS_CALL_FLAGS_NONE, 5000, NULL, &error);
++    if (reply == NULL) {
++        g_clear_error (&error);
++        return FALSE;
++    }
++    g_variant_unref (reply);
++    return TRUE;
++}
++
++static void
++caller_vanished_cb (GDBusConnection *conn, const char *sender_name,
++                    const char *object_path, const char *interface_name,
++                    const char *signal_name, GVariant *parameters,
++                    gpointer user_data)
++{
++    (void) conn; (void) sender_name; (void) object_path;
++    (void) interface_name; (void) signal_name;
++    VanishWatch *watch = user_data;
++    const char *name = NULL, *old_owner = NULL, *new_owner = NULL;
++    g_variant_get (parameters, "(&s&s&s)", &name, &old_owner, &new_owner);
++    if (new_owner[0] != '\0' || g_strcmp0 (name, watch->sender) != 0)
++        return;
++
++    GList *tokens = g_hash_table_get_keys (pending_display_by_token);
++    for (GList *t = tokens; t != NULL; t = t->next) {
++        PendingDisplay *pd =
++            g_hash_table_lookup (pending_display_by_token, t->data);
++        if (pd == NULL)
++            continue;
++        GList *matches = NULL;
++        for (GList *l = pd->invocations; l != NULL; l = l->next) {
++            PendingInvocation *pi = l->data;
++            if (g_strcmp0 (pi->sender, watch->sender) == 0)
++                matches = g_list_append (matches, pi);
++        }
++        for (GList *m = matches; m != NULL; m = m->next) {
++            PendingInvocation *pi = m->data;
++            pd->invocations = g_list_remove (pd->invocations, pi);
++            pending_invocation_reply (pi, FALSE, NULL, "caller disconnected");
++            pending_invocation_free (pi);
++        }
++        g_list_free (matches);
++        if (pd->invocations == NULL)
++            pending_display_complete (pd, FALSE, NULL, NULL, TRUE);
++    }
++    g_list_free (tokens);
++}
++
++/* Registers a waiter (with vanish watch) on pd. Returns FALSE when the
++ * caller is already gone; pd is then completed if it has no waiters. */
++static gboolean
++add_waiter (PendingDisplay *pd, GDBusMethodInvocation *invocation,
++            gboolean wants_path, const char *sender)
++{
++    PendingInvocation *pi = g_new0 (PendingInvocation, 1);
++    pi->invocation = invocation;
++    pi->wants_path = wants_path;
++    pi->sender = g_strdup (sender);
++
++    VanishWatch *watch = g_new0 (VanishWatch, 1);
++    watch->sender = g_strdup (sender);
++    vanish_watches = g_list_prepend (vanish_watches, watch);
++    watch->subscription = g_dbus_connection_signal_subscribe (
++        system_conn, "org.freedesktop.DBus", "org.freedesktop.DBus",
++        "NameOwnerChanged", "/org/freedesktop/DBus", sender,
++        G_DBUS_SIGNAL_FLAGS_NONE, caller_vanished_cb, watch, NULL);
++
++    if (!caller_name_alive (sender)) {
++        pending_invocation_reply (pi, FALSE, NULL, "caller disconnected");
++        pending_invocation_free (pi);
++        if (pd->invocations == NULL)
++            pending_display_complete (pd, FALSE, NULL, NULL, TRUE);
++        return FALSE;
++    }
++
++    pd->invocations = g_list_append (pd->invocations, pi);
++    return TRUE;
++}
++
+ static void
+ factory_method_call (GDBusConnection *conn, const char *sender,
+                      const char *object_path, const char *interface_name,
+@@ -2008,10 +2128,9 @@ factory_method_call (GDBusConnection *conn, const char *sender,
+         while (g_hash_table_iter_next (&iter, &key, &val)) {
+             PendingDisplay *pd = val;
+             if (g_strcmp0 (pd->seat, seat) == 0) {
+-                PendingInvocation *pi = g_new0 (PendingInvocation, 1);
+-                pi->invocation = invocation;
+-                pi->wants_path = is_transient;
+-                pd->invocations = g_list_append (pd->invocations, pi);
++                gboolean alive =
++                    add_waiter (pd, invocation, is_transient, sender);
++                (void) alive;
+                 g_free (seat);
+                 return;
+             }
+@@ -2021,19 +2140,16 @@ factory_method_call (GDBusConnection *conn, const char *sender,
+     PendingDisplay *pd = g_new0 (PendingDisplay, 1);
+     pd->token = next_display_token++;
+     pd->seat = seat;
+-    {
+-        PendingInvocation *pi = g_new0 (PendingInvocation, 1);
+-        pi->invocation = invocation;
+-        pi->wants_path = is_transient;
+-        pd->invocations = g_list_append (pd->invocations, pi);
+-    }
+     g_hash_table_insert (pending_display_by_token,
+                          (gpointer) (guintptr) pd->token, pd);
+     {
+-        GSource *src = g_timeout_source_new_seconds (10);
++        GSource *src =
++            g_timeout_source_new_seconds (opt.display_timeout_sec);
+         g_source_set_callback (src, (GSourceFunc) display_timeout_cb, pd, NULL);
+         pd->timeout_source = attach_source (src);
+     }
++    if (!add_waiter (pd, invocation, is_transient, sender))
++        return;
+     if (opt.auth.display_create_transient != NULL) {
+         opt.auth.display_create_transient (opt.auth.auth_data, pd->token, seat);
+     } else {
+@@ -2055,13 +2171,10 @@ display_result_cb (gpointer data)
+         g_hash_table_lookup (pending_display_by_token,
+                              (gpointer) (guintptr) task->token);
+     if (pd != NULL) {
+-        g_hash_table_remove (pending_display_by_token,
+-                             (gpointer) (guintptr) task->token);
+         if (task->result == 0 && task->text != NULL && task->message != NULL &&
+             system_conn != NULL)
+             register_display_stub (task->message, task->text);
+-        pending_display_reply (pd, task->result == 0, task->text);
+-        pending_display_free (pd);
++        pending_display_complete (pd, task->result == 0, task->text, NULL, FALSE);
+     }
+     return G_SOURCE_REMOVE;
+ }
+@@ -2194,6 +2307,7 @@ apply_config (const GnomeCompatConfig *config)
+     opt.fail_window_sec = 0;
+     opt.rate_window_sec = 0;
+     opt.conversation_timeout_sec = 0;
++    opt.display_timeout_sec = 0;
+     if (config != NULL) {
+         if (config->runtime_dir != NULL)
+             opt.runtime_dir = g_strdup (config->runtime_dir);
+@@ -2229,6 +2343,12 @@ apply_config (const GnomeCompatConfig *config)
+         const char *env = g_getenv ("COMPAT_CONVERSATION_TIMEOUT_SEC");
+         opt.conversation_timeout_sec = env ? atoi (env) : CONVERSATION_TIMEOUT_SEC;
+     }
++    if (opt.display_timeout_sec == 0) {
++        const char *env = g_getenv ("COMPAT_DISPLAY_TIMEOUT_SEC");
++        opt.display_timeout_sec = env ? atoi (env) : 20;
++        if (opt.display_timeout_sec <= 0)
++            opt.display_timeout_sec = 20;
++    }
+ }
+ 
+ static gpointer
+@@ -2308,6 +2428,31 @@ gnome_thread_main (gpointer data)
+             g_dbus_connection_unregister_object (system_conn, factory_reg_id);
+         manager_reg_id = 0;
+         factory_reg_id = 0;
++
++        /* O6: answer pending factory invocations before dropping the
++         * connection (each invocation holds its own connection ref,
++         * so a closing bus is safe: GDBus drops undeliverable replies). */
++        if (pending_display_by_token != NULL) {
++            GList *pending = g_hash_table_get_values (pending_display_by_token);
++            for (GList *l = pending; l != NULL; l = l->next)
++                pending_display_complete (l->data, FALSE, NULL,
++                                          "display manager is shutting down",
++                                          FALSE);
++            g_list_free (pending);
++        }
++        /* Watches live until here so queued NameOwnerChanged callbacks
++         * can never touch freed memory. */
++        for (GList *l = vanish_watches; l != NULL; l = l->next) {
++            VanishWatch *watch = l->data;
++            if (watch->subscription != 0)
++                g_dbus_connection_signal_unsubscribe (system_conn,
++                                                      watch->subscription);
++            g_free (watch->sender);
++            g_free (watch);
++        }
++        g_list_free (vanish_watches);
++        vanish_watches = NULL;
++
+         g_clear_object (&system_conn);
+     }
+     if (display_stub_by_path != NULL) {
+@@ -2323,11 +2468,7 @@ gnome_thread_main (gpointer data)
+         display_path_by_seat = NULL;
+     }
+     if (pending_display_by_token != NULL) {
+-        GHashTableIter iter;
+-        gpointer key, val;
+-        g_hash_table_iter_init (&iter, pending_display_by_token);
+-        while (g_hash_table_iter_next (&iter, &key, &val))
+-            pending_display_free (val);
++        /* Entries were completed (and removed) above; teardown only. */
+         g_hash_table_destroy (pending_display_by_token);
+         pending_display_by_token = NULL;
+     }
+diff --git a/src/daemon/gnome/gnome-compat.h b/src/daemon/gnome/gnome-compat.h
+index ef97760..639eb54 100644
+--- a/src/daemon/gnome/gnome-compat.h
++++ b/src/daemon/gnome/gnome-compat.h
+@@ -52,6 +52,9 @@ typedef struct {
+     /* Stage 5: ensure a greeter display exists on the given seat
+      * (invoked on the GLib thread; reply via deliver_display_result). */
+     void (*display_create_transient)(void *data, guint64 token, const char *seat_name);
++    /* Issue #9: the factory request reached a terminal state without a
++     * display (timeout or all callers gone); release Qt-side ownership. */
++    void (*display_cancel)(void *data, guint64 token);
+     void *auth_data;
+ } GnomeAuthCallbacks;
+ 

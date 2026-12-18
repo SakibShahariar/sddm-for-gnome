@@ -419,3 +419,54 @@ any code moves.
   first run, green on re-run; standalone code untouched); integrated
   suite in CI on this commit. Helper-only-kill orphan behavior
   (audit R2) explicitly out of scope, unchanged.
+
+## Issue #9 record (factory success only when the greeter is usable)
+
+- Patch1007 (`1007-factory-display-readiness.patch`, sha256
+  `245da49171f29e2448e37dbe3ed7f830a2e0a639ebda220e51eac8af68967823`):
+  - **Readiness:** `Display` treats a delivered `SocketServer::connected`
+    (greeter `GreeterProxy` sent `Connect`) as usable, exposed via
+    `isGreeterConnected()`/`greeterConnected()`. Proves the greeter
+    process and its QPA display connection are up; does not prove QML
+    rendering or PAM health.
+  - **Association:** `Seat` owns the active factory token and a
+    `QPointer<Display>` requested display; only that display can
+    complete the request. The path/VT is computed at ready time
+    (`terminalId()`), never cached, so an X11-user fallback or
+    replacement reports its own path.
+  - **Failure:** greeter `HELPER_SESSION_ERROR` (unless `displayStopped`
+    creates the existing empty-seat replacement, which inherits
+    `transientGreeter`), new `Greeter::startFailed` for
+    `HELPER_AUTH_ERROR` (scoped to the factory display; boot greeters
+    unaffected), `Seat::displayRetryExhausted`, fallback exhaustion, and
+    the 20 s GLib backstop (`COMPAT_DISPLAY_TIMEOUT_SEC`) all complete
+    the token as failure. A failed never-usable display is removed and
+    the VT recovered.
+  - **Cancellation/ownership:** one terminal transition in GLib
+    (`done`) with per-waiter reply guards; caller watches subscribe to
+    `NameOwnerChanged` then verify `GetNameOwner` (race-free by D-Bus
+    ordering); the last vanished waiter invalidates the token. Qt cancel
+    is first-handler-wins: it clears the token before checking
+    connectedness, adopts a connected greeter, removes an unconnected
+    one. Late Qt results are ignored. Pending invocations receive a
+    shutdown error at daemon stop (O6).
+- Stack pristine → Fedora → 1000–1007 applies cleanly and reproduces
+  the dev tree byte-identically (verified in /tmp, `diff -rq` clean;
+  Patch1000–1006 hashes unchanged).
+- Mock build with Patch1007: **success**; installed in VM
+  (`/usr/bin/sddm` sha256 `6e60728a…`), boot autologin verified.
+- Suites: integrated **84/84** (adds factory failure, timeout+late
+  completion (no stub), concurrent dedup one-creation, vanished-caller
+  cancellation); standalone 73/73.
+- VM acceptance: normal factory create + dedup → same
+  `seat0_2` path, one greeter; broken compositor exec → immediate
+  factory error, no orphan processes; compositor without socket →
+  error at 15 s (under the 20 s backstop), no orphan; greeter
+  AUTH_ERROR → error in ~1 s; X11 retry exhaustion → error and VT
+  recovered to the session (pre-fix this stranded tty2); Patch1006
+  crash spot-check → `exited with 2`, VT returned, session survived
+  and unlocked; SELinux Enforcing, no AVCs.
+- Known limits: X11-rootful is excluded from the bounded guarantee
+  (unbounded `readLine` in `XorgDisplayServer::start`); X11-user
+  fallback success and Relogin-owned replacement were not separately
+  VM-verified in this round; multi-seat remains single-seat in the VM.
