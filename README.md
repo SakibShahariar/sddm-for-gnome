@@ -41,6 +41,8 @@ relying on a graphical boot. Stock rollback:
 ```
 sudo dnf install -y --allowerasing sddm sddm-themes
 sudo systemctl enable sddm.service
+sudo systemctl restart sddm.service   # or: sudo systemctl reboot
+systemctl is-active sddm.service      # expect: active
 ```
 
 Exact fork-reinstall filenames/dependencies and the full TTY recovery
