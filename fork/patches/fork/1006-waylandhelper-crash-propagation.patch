@@ -103,10 +103,10 @@ index d98562c..366b855 100644
      if (m_watcher->status() == WaylandSocketWatcher::Started) {
          m_environment.insert(QStringLiteral("WAYLAND_DISPLAY"), m_watcher->socketName());
 diff --git a/src/helper/waylandhelper.h b/src/helper/waylandhelper.h
-index c938660..f8e200e 100644
+index c938660..d2e48a7 100644
 --- a/src/helper/waylandhelper.h
 +++ b/src/helper/waylandhelper.h
-@@ -23,6 +23,42 @@
+@@ -23,6 +23,44 @@
  #include <QProcess>
  
  namespace SDDM {
@@ -138,10 +138,12 @@ index c938660..f8e200e 100644
 +    default:
 +        return true;
 +    }
-+    // Field boundary: the state is one character, followed by
-+    // whitespace (or end of data). Reject e.g. "Sx".
-+    if (i + 1 < statContents.size()
-+        && statContents.at(i + 1) != ' ' && statContents.at(i + 1) != '\t')
++    // Field boundary: the state is one character and a real record
++    // has more fields after it, so it must be followed by whitespace.
++    // Reject e.g. "Sx" and truncated data ending right after the state.
++    if (i + 1 >= statContents.size())
++        return true;
++    if (statContents.at(i + 1) != ' ' && statContents.at(i + 1) != '\t')
 +        return true;
 +    return state == 'Z' || state == 'X';
 +}
@@ -149,7 +151,7 @@ index c938660..f8e200e 100644
  class WaylandSocketWatcher;
  
  class WaylandHelper : public QObject
-@@ -44,6 +80,14 @@ private:
+@@ -44,6 +82,14 @@ private:
      QProcess *m_greeterProcess = nullptr;
      WaylandSocketWatcher * const m_watcher;
  

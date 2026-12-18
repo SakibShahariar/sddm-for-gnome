@@ -34,7 +34,8 @@ int main()
     check("T stopped", "1234 (weston) T 1 1234 1234 0 -1 0", false);
     check("t tracing stop", "1234 (weston) t 1 1234 1234 0 -1 0", false);
     check("I idle", "1234 (weston) I 1 1234 1234 0 -1 0", false);
-    check("state at end of data", "1234 (weston) S", false);
+    check("state at end of data", "1234 (weston) S", true);
+    check("dead state at end of data", "1234 (weston) Z", true);
     check("state then tab", "1234 (weston) S\t1 1234", false);
 
     // comm may contain spaces and parentheses: only the LAST ')' ends it.

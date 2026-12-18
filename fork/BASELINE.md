@@ -332,7 +332,7 @@ any code moves.
 ## Issue #7 record (Wayland greeter crash propagation)
 
 - Patch1006 (`1006-waylandhelper-crash-propagation.patch`, sha256
-  `c300c97f461a2659ded1b3dbd3a00e35a19a0abb0c8d86aeecc03a17c34f80a2`):
+  `a4562eb9e289b079397cb19f84902de6e7899f3b23452b66981f6c350b7bc4b0`):
   `WaylandHelper` gains explicit intentional-stop tracking
   (`m_stopping`, set first in `stop()` before any `waitForFinished`
   nested event-loop processing). Unexpected compositor exit (any
@@ -390,6 +390,10 @@ any code moves.
   by whitespace or end of data (so `Sx` is rejected, not read as
   `S`). Focused tests extended to 22 checks (adds t, end-of-data,
   tab delimiter, ?, Q, Sx, Zx).
+- Truncated-record rejection (Commander review): the state must be
+  followed by whitespace (space/tab); end-of-data right after the
+  state is malformed → dead, including a dead-state character like
+  `1234 (weston) Z`. Focused tests now 23 checks.
 - Stack pristine → Fedora → 1000–1006 applies cleanly and reproduces
   the dev tree byte-identically (verified in /tmp, `diff -rq` clean).
 - Mock build with Patch1006: **success** (main RPM 632K;
