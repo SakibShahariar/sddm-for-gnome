@@ -28,6 +28,25 @@ SDDM and GNOME Shell unmodified. See `RESEARCH.md` for the full
 source-traced analysis, SDDM-vs-GDM comparison, Fedora packaging notes,
 security considerations, testing strategy, and phased plan.
 
+## Installing / rolling back the fork
+
+Build RPMs in a Fedora 45 VM/container (`BUILD_MOCK=1 fork/build-srpm.sh`;
+output in `fork/out/mock/`), then install the main, themes, and
+wayland-generic packages with `dnf install --allowerasing` and enable
+the unit with `systemctl enable sddm.service`. Replacing the display
+manager removes the `display-manager.service` alias until the unit is
+re-enabled, so rehearse the rollback from a TTY (Ctrl+Alt+F3) before
+relying on a graphical boot. Stock rollback:
+
+```
+sudo dnf install -y --allowerasing sddm sddm-themes
+sudo systemctl enable sddm.service
+```
+
+Exact fork-reinstall filenames/dependencies and the full TTY recovery
+procedure are in `fork/BASELINE.md`, "Rollback / reinstall / TTY
+recovery" (issue #12).
+
 ## Documents
 
 - [`RESEARCH.md`](RESEARCH.md) — upstream architecture audit (2026-12-16)

@@ -59,9 +59,78 @@ verify with `sha256sum sources/*` against the SRPM extraction).
 
 Intentionally unchanged: binary names (`sddm`, `sddm-greeter`, helpers),
 `display-manager.service` alias, user `sddm`, PAM service names, installed
-paths, build flags (Qt6), and every source file. Installing the fork in
-the VM therefore replaces stock SDDM in one transaction; rollback is
-`dnf install -y sddm` (the fork's `Conflicts:` makes dnf remove the fork).
+paths, build flags (Qt6), and every source file. Installing the fork
+therefore replaces stock SDDM in one transaction; rollback to stock
+requires `--allowerasing` plus an explicit `systemctl enable
+sddm.service` afterwards — see "Rollback / reinstall / TTY recovery"
+below (issue #12; the one-liner previously stated here was wrong:
+plain `dnf install -y sddm` refuses the transaction on `Conflicts:`).
+
+## Rollback / reinstall / TTY recovery (issue #12; audit F5)
+
+> **Warning — alias loss:** both packages ship the unit as
+> `sddm.service` with `Alias=display-manager.service`, and the outgoing
+> package's `%preun` removes `/etc/systemd/system/display-manager.service`
+> during the swap. Immediately after a rollback or reinstall the unit is
+> therefore **disabled/inactive** until explicitly enabled below; without
+> that step the machine boots to a text TTY with no display manager.
+> This is expected — run the `enable` step in the same sitting, ideally
+> from a TTY or SSH shell.
+
+Rollback to stock SDDM (exact VM-tested commands, Fedora 45):
+
+```
+sudo dnf install -y --allowerasing sddm sddm-themes
+sudo systemctl enable sddm.service
+sudo systemctl restart sddm.service   # or: sudo systemctl reboot
+sync
+```
+
+- `--allowerasing` is mandatory: the fork declares `Conflicts: sddm`,
+  and plain `dnf install -y sddm` refuses the transaction (verified).
+- `sddm-themes` is not pulled in automatically by the main package on
+  Fedora 45 (verified absent after a main-only swap).
+- Verify before leaving the shell:
+  `systemctl is-enabled sddm.service display-manager.service` →
+  `enabled` / `alias`; `systemctl is-active sddm.service` → `active`.
+
+Reinstall the fork (actual mock-built filenames;
+`BUILD_MOCK=1 fork/build-srpm.sh` writes them to `fork/out/mock/`):
+
+```
+sudo dnf install -y --allowerasing \
+  fork/out/mock/sddm-gnome-fork-0.21.0-1.fc45.x86_64.rpm \
+  fork/out/mock/sddm-gnome-fork-themes-0.21.0-1.fc45.noarch.rpm \
+  fork/out/mock/sddm-gnome-fork-wayland-generic-0.21.0-1.fc45.noarch.rpm
+sudo systemctl enable sddm.service
+sudo systemctl restart sddm.service   # or: sudo systemctl reboot
+sync
+```
+
+- Dependencies: the main package requires the virtual
+  `sddm-greeter-displayserver` — provided by **either**
+  `sddm-gnome-fork-wayland-generic` (default; requires `weston`) **or**
+  `sddm-gnome-fork-x11`; the two subpackages conflict with each other,
+  install exactly one. `sddm-gnome-fork-themes` requires the main
+  package at the same NEVRA. Remaining dependencies
+  (`desktop-backgrounds-compat`, `kf6-kimageformats`, `system-logos`)
+  are resolved by dnf from the repositories. The debuginfo/debugsource
+  RPMs are not needed to install.
+- Local mock RPMs are unsigned; dnf warns that OpenPGP checks were
+  skipped for `@commandline` packages. Sign them, or accept for a
+  personal install — do not fetch them from untrusted sources.
+
+TTY recovery (no graphical session needed):
+
+1. Ctrl+Alt+F3 (or a rescue/bootloader entry); log in with your normal
+   account (sudo rights suffice).
+2. `sync`, then run the stock rollback commands above verbatim.
+3. Confirm `systemctl is-enabled sddm.service` → `enabled` before
+   leaving the TTY.
+
+`/etc/sddm.conf` and `/etc/sddm.conf.d/` are `%config(noreplace)` and
+survive swaps; the fork-only `/etc/pam.d/sddm-gnome-unlock-password` is
+removed with the fork and restored on reinstall.
 
 ## Build & verification record (Stage 1)
 

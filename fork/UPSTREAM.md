@@ -50,8 +50,14 @@ and install that — the fork must never delay a security fix.
 
 ## Rollback
 
-Stock `sddm` remains one `dnf install -y sddm` away (fork declares
-`Conflicts: sddm`, so dnf swaps packages cleanly). The compatibility
-daemon is fork-agnostic and works with either package; `/etc/sddm.conf*`
+Rollback to stock and reinstall of the fork are documented with exact
+VM-verified commands in BASELINE.md ("Rollback / reinstall / TTY
+recovery", issue #12). In short: because the fork declares
+`Conflicts: sddm`, the swap needs
+`dnf install -y --allowerasing sddm sddm-themes` followed by
+`systemctl enable sddm.service` — the outgoing `%preun` removes the
+`display-manager.service` alias, so without the enable step no display
+manager is enabled. The compatibility daemon is fork-agnostic and
+works with either package; `/etc/sddm.conf*`
 is package-managed config — back it up before first fork install on any
 machine (done in the VM for Stage 1).

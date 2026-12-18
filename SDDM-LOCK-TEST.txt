@@ -72,3 +72,28 @@ Notes
 - If GNOME still shows "Screen Lock disabled" after a rollback reboot,
   you are probably still in an SDDM-launched session started before the
   rollback: log out completely or reboot (section B ends in reboot).
+
+E. FORK (sddm-gnome-fork) ROLLBACK / REINSTALL (issue #12, VM-verified)
+------------------------------------------------------------------------
+  Sections A-D above are the standalone-daemon era. For machines running
+  the sddm-gnome-fork RPM instead, use this instead. WARNING: the swap
+  removes the display-manager.service alias (outgoing %preun), leaving
+  sddm.service disabled until re-enabled below — boot to a TTY
+  (Ctrl+Alt+F3, log in) or use SSH, and finish the enable step before
+  leaving the shell. Plain `dnf install -y sddm` FAILS (Conflicts);
+  --allowerasing is required.
+    sudo dnf install -y --allowerasing sddm sddm-themes
+    sudo systemctl enable sddm.service
+    sudo systemctl restart sddm.service   # or: sudo systemctl reboot
+    sync
+    # verify: systemctl is-enabled sddm.service display-manager.service
+    #   -> enabled / alias
+  Reinstall the fork (mock output in fork/out/mock/; install the
+  wayland-generic subpackage XOR the x11 subpackage, never both):
+    sudo dnf install -y --allowerasing \
+      fork/out/mock/sddm-gnome-fork-0.21.0-1.fc45.x86_64.rpm \
+      fork/out/mock/sddm-gnome-fork-themes-0.21.0-1.fc45.noarch.rpm \
+      fork/out/mock/sddm-gnome-fork-wayland-generic-0.21.0-1.fc45.noarch.rpm
+    sudo systemctl enable sddm.service
+    sudo systemctl restart sddm.service   # or: sudo systemctl reboot
+    sync
