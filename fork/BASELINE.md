@@ -332,7 +332,7 @@ any code moves.
 ## Issue #7 record (Wayland greeter crash propagation)
 
 - Patch1006 (`1006-waylandhelper-crash-propagation.patch`, sha256
-  `f144df9b50c8ea09873ea63556aae9ebd5c8356dbfef62e406ab06f4bf22d280`):
+  `397457bf923875da9627cf213193c608fde07f942c7413e14d084e0902b89359`):
   `WaylandHelper` gains explicit intentional-stop tracking
   (`m_stopping`, set first in `stop()` before any `waitForFinished`
   nested event-loop processing). Unexpected compositor exit (any
@@ -350,6 +350,21 @@ any code moves.
   audit F3 logout-poisoning mechanism). `terminalId()`,
   session-VT bookkeeping, `displayStopped()`, `jumpToVt`, X11, and
   #9 factory readiness deliberately untouched.
+- Exit-code race (verified, Qt 6.12.1 in the VM, micro-test with real
+  QProcess children): `QCoreApplication::quit()` is `exit(0)`, so a
+  clean greeter exit delivered *after* the compositor handler's
+  `exit(HELPER_SESSION_ERROR)` overwrites the failure code with 0
+  (same-stack order reproduced: `exit(2); quit()` → return 0; with two
+  simultaneously exiting children, 4/20 runs delivered both handlers
+  and returned 0 despite the compositor failing first). Fixed with a
+  sticky `m_failed` flag: a failure sets it, and the clean-greeter
+  branch only calls `quit()` when it is unset (fixed-handler re-runs
+  return 2 whenever the failure is delivered). Order-2 (clean greeter
+  delivered first, compositor failure after) still ends in
+  HELPER_SESSION_ERROR when both are delivered; if only the greeter
+  event is delivered before loop exit the helper exits 0, which is the
+  normal post-login success path (compositor then torn down
+  intentionally with `m_stopping` set).
 - Stack pristine → Fedora → 1000–1006 applies cleanly and reproduces
   the dev tree byte-identically (verified in /tmp, `diff -rq` clean).
 - Mock build with Patch1006: **success** (main RPM 632K;

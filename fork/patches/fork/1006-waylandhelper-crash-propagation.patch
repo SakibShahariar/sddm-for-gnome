@@ -1,5 +1,5 @@
 diff --git a/src/helper/waylandhelper.cpp b/src/helper/waylandhelper.cpp
-index d98562c..9bc766e 100644
+index d98562c..f537ae0 100644
 --- a/src/helper/waylandhelper.cpp
 +++ b/src/helper/waylandhelper.cpp
 @@ -26,6 +26,7 @@
@@ -21,7 +21,7 @@ index d98562c..9bc766e 100644
      m_watcher->stop();
      stopProcess(m_greeterProcess);
      stopProcess(m_serverProcess);
-@@ -79,10 +84,16 @@ bool WaylandHelper::startProcess(const QString &cmd, QProcess **p)
+@@ -79,10 +84,20 @@ bool WaylandHelper::startProcess(const QString &cmd, QProcess **p)
      });
      qDebug() << "Starting Wayland process" << cmd << m_environment.value(QStringLiteral("USER"));
      connect(process, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
@@ -36,12 +36,16 @@ index d98562c..9bc766e 100644
 +        // here would make HelperApp report success and the daemon
 +        // would never react. Intentional teardown is guarded by
 +        // m_stopping, set before stopProcess() spins event loops.
-+        if (!m_stopping)
++        // m_failed is sticky: a later clean greeter exit must not
++        // overwrite this failure code (quit() is exit(0)).
++        if (!m_stopping) {
++            m_failed = true;
 +            QCoreApplication::instance()->exit(Auth::HELPER_SESSION_ERROR);
++        }
      });
  
      auto args = QProcess::splitCommand(cmd);
-@@ -116,9 +127,19 @@ void WaylandHelper::startGreeter(const QString &cmd)
+@@ -116,9 +131,23 @@ void WaylandHelper::startGreeter(const QString &cmd)
          qInfo() << m_greeterProcess->readAllStandardOutput();
      });
      connect(m_greeterProcess, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
@@ -54,26 +58,34 @@ index d98562c..9bc766e 100644
 +        // keep the existing success behavior (quit() -> exit 0).
 +        // While stopping, do nothing: stop() is already tearing down
 +        // (possibly inside a nested waitForFinished event loop).
++        // A clean exit after a failure must not call quit() (exit(0))
++        // and overwrite the sticky failure code.
 +        if (!m_stopping) {
-+            if (exitCode != 0 || exitStatus != QProcess::NormalExit)
++            if (exitCode != 0 || exitStatus != QProcess::NormalExit) {
++                m_failed = true;
 +                QCoreApplication::instance()->exit(Auth::HELPER_SESSION_ERROR);
-+            else
++            } else if (!m_failed) {
 +                QCoreApplication::instance()->quit();
++            }
 +        }
      });
      if (m_watcher->status() == WaylandSocketWatcher::Started) {
          m_environment.insert(QStringLiteral("WAYLAND_DISPLAY"), m_watcher->socketName());
 diff --git a/src/helper/waylandhelper.h b/src/helper/waylandhelper.h
-index c938660..ffc2c7b 100644
+index c938660..cc6c410 100644
 --- a/src/helper/waylandhelper.h
 +++ b/src/helper/waylandhelper.h
-@@ -44,6 +44,10 @@ private:
+@@ -44,6 +44,14 @@ private:
      QProcess *m_greeterProcess = nullptr;
      WaylandSocketWatcher * const m_watcher;
  
 +    // Set at the start of stop(): child exits during intentional
 +    // teardown are not failures (issue #7).
 +    bool m_stopping { false };
++    // Sticky: once an unexpected child exit requested the failure exit
++    // code, a later clean greeter exit must not overwrite it with
++    // quit()/0 (QCoreApplication::quit() is exit(0), issue #7).
++    bool m_failed { false };
 +
      bool startProcess(const QString &cmd, QProcess **p = nullptr);
  };
