@@ -168,3 +168,28 @@ any code moves.
 - Mock build with Patch1002: **success**; RPM installed in VM,
   lock/unlock passes, no AVCs; `strings` on the RPM daemon shows
   no self_exe remnants. Integrated suite 74/74, standalone 73/73.
+
+## Cleanup #11 record (VT STRINGIFY fix)
+
+- Patch1004 (`1004-fix-vt-stringify.patch`, sha256
+  `ff490b88d52b210112015651a1addbf913aea6956c04b85bf5d8c7f56ec18507`):
+  one-line fix in `fetchAvailableVt()` — `QStringLiteral("tty%1").arg(SDDM_INITIAL_VT)`
+  replaces the broken `STRINGIFY(SDDM_INITIAL_VT)` name. Patch1003
+  (issue #6) is unmodified (sha256 `1b7c9c4f…`) and remains
+  uncommitted with its spec line pending Commander sequencing;
+  the spec Patch1004 line is likewise held in the working tree
+  with #6's. Stack 1000→1001→1002→1003→1004 applies cleanly and
+  reproduces the dev tree byte-identically (verified host-side).
+- Mock build with the full working stack: **success**; RPM
+  installed in VM, lock cycle passes, no AVCs.
+- VM VT evidence: with the autologin session occupying tty1, the
+  factory greeter now allocates tty2 (`seat0_2` path, greeter
+  session on tty2, VT switch + render verified); with tty1 free
+  the initial VT remains 1 (boot greeter/session layouts
+  unchanged). Note: with `Relogin=true` the transient greeter
+  additionally dies on its autologin attempt (upstream
+  `attemptAutologin` on every display) — recorded as a separate
+  upstream interaction for Commander/Stage-6 awareness, not
+  introduced or worsened by this fix; validation used
+  `Relogin=false` in the VM config only where noted.
+- Suites: integrated 74/74, standalone 73/73.
