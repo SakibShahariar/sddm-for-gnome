@@ -1,5 +1,5 @@
 diff --git a/src/helper/waylandhelper.cpp b/src/helper/waylandhelper.cpp
-index d98562c..f537ae0 100644
+index d98562c..57d1439 100644
 --- a/src/helper/waylandhelper.cpp
 +++ b/src/helper/waylandhelper.cpp
 @@ -26,6 +26,7 @@
@@ -10,7 +10,32 @@ index d98562c..f537ae0 100644
  
  #include <fcntl.h>
  #include <unistd.h>
-@@ -61,6 +62,10 @@ void stopProcess(QProcess *process)
+@@ -45,6 +46,24 @@ bool WaylandHelper::startCompositor(const QString &cmd)
+     return startProcess(cmd, &m_serverProcess);
+ }
+ 
++// True if the process has already exited, even when its finished()
++// signal has not been delivered yet (QProcess::state() may still say
++// Running for an un-reaped zombie). Linux: /proc/<pid>/stat state 'Z'.
++static bool processAlreadyDead(QProcess *process)
++{
++    if (!process || process->state() == QProcess::NotRunning)
++        return true;
++    const qint64 pid = process->processId();
++    if (pid <= 0)
++        return true;
++    QFile stat(QStringLiteral("/proc/%1/stat").arg(pid));
++    if (!stat.open(QIODevice::ReadOnly))
++        return true;
++    const QByteArray contents = stat.readAll();
++    const int paren = contents.lastIndexOf(')');
++    return paren >= 0 && paren + 2 < contents.size() && contents.at(paren + 2) == 'Z';
++}
++
+ void stopProcess(QProcess *process)
+ {
+     if (process && process->state() != QProcess::NotRunning) {
+@@ -61,6 +80,10 @@ void stopProcess(QProcess *process)
  
  void WaylandHelper::stop()
  {
@@ -21,7 +46,7 @@ index d98562c..f537ae0 100644
      m_watcher->stop();
      stopProcess(m_greeterProcess);
      stopProcess(m_serverProcess);
-@@ -79,10 +84,20 @@ bool WaylandHelper::startProcess(const QString &cmd, QProcess **p)
+@@ -79,10 +102,20 @@ bool WaylandHelper::startProcess(const QString &cmd, QProcess **p)
      });
      qDebug() << "Starting Wayland process" << cmd << m_environment.value(QStringLiteral("USER"));
      connect(process, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
@@ -45,7 +70,7 @@ index d98562c..f537ae0 100644
      });
  
      auto args = QProcess::splitCommand(cmd);
-@@ -116,9 +131,23 @@ void WaylandHelper::startGreeter(const QString &cmd)
+@@ -116,9 +149,29 @@ void WaylandHelper::startGreeter(const QString &cmd)
          qInfo() << m_greeterProcess->readAllStandardOutput();
      });
      connect(m_greeterProcess, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
@@ -62,6 +87,12 @@ index d98562c..f537ae0 100644
 +        // and overwrite the sticky failure code.
 +        if (!m_stopping) {
 +            if (exitCode != 0 || exitStatus != QProcess::NormalExit) {
++                m_failed = true;
++                QCoreApplication::instance()->exit(Auth::HELPER_SESSION_ERROR);
++            } else if (!m_failed && processAlreadyDead(m_serverProcess)) {
++                // The compositor may already be dead with its finished
++                // signal still undelivered; quit() (exit 0) would then
++                // report success for a dead display.
 +                m_failed = true;
 +                QCoreApplication::instance()->exit(Auth::HELPER_SESSION_ERROR);
 +            } else if (!m_failed) {

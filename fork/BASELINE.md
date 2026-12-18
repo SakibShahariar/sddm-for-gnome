@@ -332,7 +332,7 @@ any code moves.
 ## Issue #7 record (Wayland greeter crash propagation)
 
 - Patch1006 (`1006-waylandhelper-crash-propagation.patch`, sha256
-  `397457bf923875da9627cf213193c608fde07f942c7413e14d084e0902b89359`):
+  `1cadd79435166dc3cf3c5b321396d706cb79351200dece05ee0c754681d29c4e`):
   `WaylandHelper` gains explicit intentional-stop tracking
   (`m_stopping`, set first in `stop()` before any `waitForFinished`
   nested event-loop processing). Unexpected compositor exit (any
@@ -365,6 +365,16 @@ any code moves.
   event is delivered before loop exit the helper exits 0, which is the
   normal post-login success path (compositor then torn down
   intentionally with `m_stopping` set).
+- Reverse order verified with independent QProcess children (same
+  registration order as WaylandHelper, 40+ runs each): the greeter
+  clean-exit handler can be delivered *first* while the compositor is
+  already dead but its finished signal is undelivered and
+  `QProcess::state()` still reports `Running` (un-reaped zombie) —
+  pre-fix control returned 0 in 2/40 such runs. Fixed by checking
+  `/proc/<pid>/stat` state `Z` (helper `processAlreadyDead`) in the
+  clean-greeter branch before `quit()`: fixed runs return 2 in every
+  compositor-dead case (9/9 across modes) and 0 only when the
+  compositor is verifiably alive at decision time (7/60; mode I).
 - Stack pristine → Fedora → 1000–1006 applies cleanly and reproduces
   the dev tree byte-identically (verified in /tmp, `diff -rq` clean).
 - Mock build with Patch1006: **success** (main RPM 632K;
