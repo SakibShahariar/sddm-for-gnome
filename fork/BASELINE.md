@@ -470,3 +470,37 @@ any code moves.
   (unbounded `readLine` in `XorgDisplayServer::start`); X11-user
   fallback success and Relogin-owned replacement were not separately
   VM-verified in this round; multi-seat remains single-seat in the VM.
+
+## Issue #9 follow-up record (async waiter ownership)
+
+- Patch1008 (`1008-waiter-async-ownership.patch`, sha256
+  `e92482e9119cee531a671b5b2cd296d0b4e69063cfdf4ecc6a9423ac6985b2c0`):
+  `caller_name_alive()`'s synchronous `GetNameOwner`
+  (`g_dbus_connection_call_sync`, 5 s, GLib thread) is replaced by an
+  asynchronous `g_dbus_connection_call` with its own callback; the
+  `NameOwnerChanged` subscription is installed before the check, so a
+  vanish in between is never missed and either callback may cancel the
+  waiter (idempotent via `removed`).
+- Waiter ownership: `PendingInvocation` is refcounted (list ref +
+  in-flight owner-check ref). Each waiter owns its `NameOwnerChanged`
+  subscription; detaching unsubscribes it, and the waiter is released
+  when the list and any in-flight callback have dropped their refs.
+  The global `vanish_watches` list is gone; multiple waiters from one
+  caller have independent watches. The last cancelled waiter completes
+  the pending display once (single `done` transition, one Qt cancel).
+- Focused integrated checks: caller alive at registration (normal
+  factory success), vanished caller cancels exactly once, and one of
+  two vanished callers keeps creation alive for the other
+  (`tests/test_protocol.py`). The suite is 86/86; the standalone suite
+  is 73/73.
+- VM re-checks on the Patch1007 RPM (Patch1008 changes waiter plumbing
+  only): X11-user display start does not reach greeter readiness in this
+  VM; the factory now returns an error at the 20 s backstop with the
+  session VT intact (previously a false success). Relogin-owned
+  replacement remains not separately reproducible in the VM (the
+  replacement path requires an empty seat, which cannot occur while the
+  calling session exists); documented as a limitation, covered by the
+  code path and integrated cancellation tests.
+- Pre-existing synchronous calls in the factory entry
+  (`GetConnectionCredentials`/logind session resolution, Manager paths)
+  are unchanged and out of this follow-up's scope.

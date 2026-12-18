@@ -509,7 +509,24 @@ def main():
             blog = (open(bridge_log, encoding="utf-8").read()
                     if os.path.exists(bridge_log) else "")
             check("vanished caller cancels factory request",
-                  "CANCEL" in blog, blog[-120:])
+                  blog.count("CANCEL") == 1, blog[-120:])
+
+            # One of two callers disconnects: creation must continue.
+            h.start_daemon("permit", {"COMPAT_TEST_DISPLAY_MODE": "slow"})
+            open(bridge_log, "w").close()
+            partial = subprocess.Popen([sys.executable, "-c", vanish_code])
+            time.sleep(0.15)
+            one_path = c.call(
+                "org.gnome.DisplayManager", FACTORY_PATH, FACTORY,
+                "CreateTransientDisplay", None,
+                GLib.VariantType("(o)")).unpack()[0]
+            partial.wait(timeout=10)
+            time.sleep(0.2)
+            blog = (open(bridge_log, encoding="utf-8").read()
+                    if os.path.exists(bridge_log) else "")
+            check("one of multiple vanished callers keeps creation",
+                  one_path.startswith("/org/gnome/DisplayManager/Displays/")
+                  and "CANCEL" not in blog, f"path={one_path} blog={blog[-80:]}")
 
         # OpenSession already covered; deny daemon: wrong password path.
         # Short failure window so the cross-channel rate-limit recovery

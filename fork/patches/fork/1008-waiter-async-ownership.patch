@@ -1,0 +1,285 @@
+diff --git a/src/daemon/gnome/gnome-compat.c b/src/daemon/gnome/gnome-compat.c
+index 4e2bc35..427966c 100644
+--- a/src/daemon/gnome/gnome-compat.c
++++ b/src/daemon/gnome/gnome-compat.c
+@@ -1756,12 +1756,21 @@ static const GDBusInterfaceVTable manager_vtable = {
+ /* validated no-op (see audit: Shell never calls it; destroying a    */
+ /* live greeter mid-auth would be unsafe).                           */
+ 
+-typedef struct {
++typedef struct PendingInvocation PendingInvocation;
++
++/* One factory waiter. Owns its NameOwnerChanged subscription and is
++ * refcounted so an in-flight asynchronous GetNameOwner callback can
++ * never touch freed memory. */
++struct PendingInvocation {
+     GDBusMethodInvocation *invocation;
+     gboolean wants_path; /* CreateTransientDisplay expects (o) reply */
+     char *sender;
++    guint64 token;
++    guint vanish_sub;
++    gint refs;        /* list ref + in-flight owner checks */
++    gboolean removed; /* detached from its pending display */
+     gboolean replied;
+-} PendingInvocation;
++};
+ 
+ typedef struct {
+     guint64 token;
+@@ -1771,16 +1780,6 @@ typedef struct {
+     gboolean done;
+ } PendingDisplay;
+ 
+-/* One D-Bus name watch per factory waiter. Watches are released at
+- * subsystem stop so a queued NameOwnerChanged callback can never use
+- * freed memory. */
+-typedef struct {
+-    char *sender;
+-    guint subscription;
+-} VanishWatch;
+-
+-static GList *vanish_watches = NULL;
+-
+ typedef struct {
+     char *seat_id;
+     char *id; /* object path */
+@@ -1920,14 +1919,34 @@ register_display_stub (const char *seat_id, const char *path)
+     g_hash_table_insert (display_path_by_seat, g_strdup (seat_id), g_strdup (path));
+ }
+ 
++static PendingInvocation *
++pending_invocation_ref (PendingInvocation *pi)
++{
++    pi->refs++;
++    return pi;
++}
++
+ static void
+-pending_invocation_free (gpointer data)
++pending_invocation_unref (PendingInvocation *pi)
+ {
+-    PendingInvocation *pi = data;
++    if (--pi->refs > 0)
++        return;
+     g_free (pi->sender);
+     g_free (pi);
+ }
+ 
++/* Detaches a waiter from its bus-name watch (idempotent). */
++static void
++pending_invocation_detach (PendingInvocation *pi)
++{
++    pi->removed = TRUE;
++    if (pi->vanish_sub != 0) {
++        if (system_conn != NULL)
++            g_dbus_connection_signal_unsubscribe (system_conn, pi->vanish_sub);
++        pi->vanish_sub = 0;
++    }
++}
++
+ /* Completes an invocation exactly once. Returns whether it was
+  * still outstanding. */
+ static gboolean
+@@ -1966,10 +1985,15 @@ pending_display_complete (PendingDisplay *pd, gboolean ok, const char *path,
+         pd->timeout_source = NULL;
+     }
+     const guint64 token = pd->token;
+-    for (GList *l = pd->invocations; l != NULL; l = l->next)
+-        pending_invocation_reply (l->data, ok, path, message);
+-    g_list_free_full (pd->invocations, pending_invocation_free);
++    GList *waiters = pd->invocations;
+     pd->invocations = NULL;
++    for (GList *l = waiters; l != NULL; l = l->next) {
++        PendingInvocation *pi = l->data;
++        pending_invocation_reply (pi, ok, path, message);
++        pending_invocation_detach (pi);
++        pending_invocation_unref (pi);
++    }
++    g_list_free (waiters);
+     if (notify_cancel && opt.auth.display_cancel != NULL)
+         opt.auth.display_cancel (opt.auth.auth_data, token);
+     g_free (pd->seat);
+@@ -1986,21 +2010,25 @@ display_timeout_cb (gpointer data)
+     return G_SOURCE_REMOVE;
+ }
+ 
+-static gboolean
+-caller_name_alive (const char *sender)
++/* Cancels one waiter: detaches it, replies once, drops the list ref
++ * and, when it was the last waiter, completes the pending display
++ * (which posts exactly one Qt-side cancellation). */
++static void
++pending_invocation_cancel (PendingInvocation *pi)
+ {
+-    GError *error = NULL;
+-    GVariant *reply = g_dbus_connection_call_sync (
+-        system_conn, "org.freedesktop.DBus", "/org/freedesktop/DBus",
+-        "org.freedesktop.DBus", "GetNameOwner",
+-        g_variant_new ("(s)", sender), G_VARIANT_TYPE ("(s)"),
+-        G_DBUS_CALL_FLAGS_NONE, 5000, NULL, &error);
+-    if (reply == NULL) {
+-        g_clear_error (&error);
+-        return FALSE;
+-    }
+-    g_variant_unref (reply);
+-    return TRUE;
++    if (pi->removed)
++        return;
++    PendingDisplay *pd = NULL;
++    if (pending_display_by_token != NULL)
++        pd = g_hash_table_lookup (pending_display_by_token,
++                                  (gpointer) (guintptr) pi->token);
++    if (pd != NULL)
++        pd->invocations = g_list_remove (pd->invocations, pi);
++    pending_invocation_detach (pi);
++    pending_invocation_reply (pi, FALSE, NULL, "caller disconnected");
++    if (pd != NULL && pd->invocations == NULL)
++        pending_display_complete (pd, FALSE, NULL, NULL, TRUE);
++    pending_invocation_unref (pi);
+ }
+ 
+ static void
+@@ -2011,40 +2039,37 @@ caller_vanished_cb (GDBusConnection *conn, const char *sender_name,
+ {
+     (void) conn; (void) sender_name; (void) object_path;
+     (void) interface_name; (void) signal_name;
+-    VanishWatch *watch = user_data;
++    PendingInvocation *pi = user_data;
+     const char *name = NULL, *old_owner = NULL, *new_owner = NULL;
+     g_variant_get (parameters, "(&s&s&s)", &name, &old_owner, &new_owner);
+-    if (new_owner[0] != '\0' || g_strcmp0 (name, watch->sender) != 0)
++    if (new_owner[0] != '\0' || g_strcmp0 (name, pi->sender) != 0)
+         return;
++    pending_invocation_ref (pi); /* survive the list-ref drop below */
++    pending_invocation_cancel (pi);
++    pending_invocation_unref (pi);
++}
+ 
+-    GList *tokens = g_hash_table_get_keys (pending_display_by_token);
+-    for (GList *t = tokens; t != NULL; t = t->next) {
+-        PendingDisplay *pd =
+-            g_hash_table_lookup (pending_display_by_token, t->data);
+-        if (pd == NULL)
+-            continue;
+-        GList *matches = NULL;
+-        for (GList *l = pd->invocations; l != NULL; l = l->next) {
+-            PendingInvocation *pi = l->data;
+-            if (g_strcmp0 (pi->sender, watch->sender) == 0)
+-                matches = g_list_append (matches, pi);
+-        }
+-        for (GList *m = matches; m != NULL; m = m->next) {
+-            PendingInvocation *pi = m->data;
+-            pd->invocations = g_list_remove (pd->invocations, pi);
+-            pending_invocation_reply (pi, FALSE, NULL, "caller disconnected");
+-            pending_invocation_free (pi);
+-        }
+-        g_list_free (matches);
+-        if (pd->invocations == NULL)
+-            pending_display_complete (pd, FALSE, NULL, NULL, TRUE);
+-    }
+-    g_list_free (tokens);
++static void
++owner_check_cb (GObject *source, GAsyncResult *result, gpointer user_data)
++{
++    PendingInvocation *pi = user_data;
++    GError *error = NULL;
++    GVariant *reply = g_dbus_connection_call_finish (
++        G_DBUS_CONNECTION (source), result, &error);
++    const gboolean no_owner = reply == NULL;
++    if (reply != NULL)
++        g_variant_unref (reply);
++    g_clear_error (&error);
++    if (no_owner)
++        pending_invocation_cancel (pi);
++    pending_invocation_unref (pi);
+ }
+ 
+-/* Registers a waiter (with vanish watch) on pd. Returns FALSE when the
+- * caller is already gone; pd is then completed if it has no waiters. */
+-static gboolean
++/* Registers a waiter on pd: subscribes to NameOwnerChanged BEFORE the
++ * asynchronous GetNameOwner check (race-free), never blocking the GLib
++ * context. A caller that disappears during registration is cancelled by
++ * whichever callback runs first; cancel is idempotent. */
++static void
+ add_waiter (PendingDisplay *pd, GDBusMethodInvocation *invocation,
+             gboolean wants_path, const char *sender)
+ {
+@@ -2052,25 +2077,22 @@ add_waiter (PendingDisplay *pd, GDBusMethodInvocation *invocation,
+     pi->invocation = invocation;
+     pi->wants_path = wants_path;
+     pi->sender = g_strdup (sender);
++    pi->token = pd->token;
++    pi->refs = 1;
+ 
+-    VanishWatch *watch = g_new0 (VanishWatch, 1);
+-    watch->sender = g_strdup (sender);
+-    vanish_watches = g_list_prepend (vanish_watches, watch);
+-    watch->subscription = g_dbus_connection_signal_subscribe (
++    pi->vanish_sub = g_dbus_connection_signal_subscribe (
+         system_conn, "org.freedesktop.DBus", "org.freedesktop.DBus",
+         "NameOwnerChanged", "/org/freedesktop/DBus", sender,
+-        G_DBUS_SIGNAL_FLAGS_NONE, caller_vanished_cb, watch, NULL);
+-
+-    if (!caller_name_alive (sender)) {
+-        pending_invocation_reply (pi, FALSE, NULL, "caller disconnected");
+-        pending_invocation_free (pi);
+-        if (pd->invocations == NULL)
+-            pending_display_complete (pd, FALSE, NULL, NULL, TRUE);
+-        return FALSE;
+-    }
++        G_DBUS_SIGNAL_FLAGS_NONE, caller_vanished_cb, pi, NULL);
+ 
+     pd->invocations = g_list_append (pd->invocations, pi);
+-    return TRUE;
++
++    pending_invocation_ref (pi); /* held by the in-flight owner check */
++    g_dbus_connection_call (
++        system_conn, "org.freedesktop.DBus", "/org/freedesktop/DBus",
++        "org.freedesktop.DBus", "GetNameOwner", g_variant_new ("(s)", sender),
++        G_VARIANT_TYPE ("(s)"), G_DBUS_CALL_FLAGS_NONE, 5000, NULL,
++        owner_check_cb, pi);
+ }
+ 
+ static void
+@@ -2128,9 +2150,7 @@ factory_method_call (GDBusConnection *conn, const char *sender,
+         while (g_hash_table_iter_next (&iter, &key, &val)) {
+             PendingDisplay *pd = val;
+             if (g_strcmp0 (pd->seat, seat) == 0) {
+-                gboolean alive =
+-                    add_waiter (pd, invocation, is_transient, sender);
+-                (void) alive;
++                add_waiter (pd, invocation, is_transient, sender);
+                 g_free (seat);
+                 return;
+             }
+@@ -2148,8 +2168,7 @@ factory_method_call (GDBusConnection *conn, const char *sender,
+         g_source_set_callback (src, (GSourceFunc) display_timeout_cb, pd, NULL);
+         pd->timeout_source = attach_source (src);
+     }
+-    if (!add_waiter (pd, invocation, is_transient, sender))
+-        return;
++    add_waiter (pd, invocation, is_transient, sender);
+     if (opt.auth.display_create_transient != NULL) {
+         opt.auth.display_create_transient (opt.auth.auth_data, pd->token, seat);
+     } else {
+@@ -2440,19 +2459,6 @@ gnome_thread_main (gpointer data)
+                                           FALSE);
+             g_list_free (pending);
+         }
+-        /* Watches live until here so queued NameOwnerChanged callbacks
+-         * can never touch freed memory. */
+-        for (GList *l = vanish_watches; l != NULL; l = l->next) {
+-            VanishWatch *watch = l->data;
+-            if (watch->subscription != 0)
+-                g_dbus_connection_signal_unsubscribe (system_conn,
+-                                                      watch->subscription);
+-            g_free (watch->sender);
+-            g_free (watch);
+-        }
+-        g_list_free (vanish_watches);
+-        vanish_watches = NULL;
+-
+         g_clear_object (&system_conn);
+     }
+     if (display_stub_by_path != NULL) {

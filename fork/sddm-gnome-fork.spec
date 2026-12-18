@@ -69,6 +69,8 @@ Patch1005:      1005-transient-greeter-no-autologin.patch
 Patch1006:      1006-waylandhelper-crash-propagation.patch
 ## fork patches (#9: report factory success only when the greeter is usable)
 Patch1007:      1007-factory-display-readiness.patch
+## fork patches (#9 follow-up: async waiter ownership, no blocking GLib calls)
+Patch1008:      1008-waiter-async-ownership.patch
 
 # Shamelessly stolen from gdm
 Source10:       sddm.pam
