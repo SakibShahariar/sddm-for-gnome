@@ -332,7 +332,7 @@ any code moves.
 ## Issue #7 record (Wayland greeter crash propagation)
 
 - Patch1006 (`1006-waylandhelper-crash-propagation.patch`, sha256
-  `1cadd79435166dc3cf3c5b321396d706cb79351200dece05ee0c754681d29c4e`):
+  `633d399f2cf4e56b8321f9ad32fc88a4a618a59ed9a984dfd692180343762351`):
   `WaylandHelper` gains explicit intentional-stop tracking
   (`m_stopping`, set first in `stop()` before any `waitForFinished`
   nested event-loop processing). Unexpected compositor exit (any
@@ -375,6 +375,15 @@ any code moves.
   clean-greeter branch before `quit()`: fixed runs return 2 in every
   compositor-dead case (9/9 across modes) and 0 only when the
   compositor is verifiably alive at decision time (7/60; mode I).
+- Parser hardening (Commander review): `processStatIndicatesDead()`
+  (inline, `waylandhelper.h`) treats state `Z` **and** `X` as dead,
+  treats empty/malformed data as dead (unknown is never taken as
+  alive), and locates the state after the LAST `)` so a comm
+  containing spaces/parentheses parses correctly; missing/unreadable
+  `/proc` entries are dead in `processAlreadyDead()`. Focused unit
+  tests (`tests/integrated/procstat_test.cpp`, run in CI):
+  15/15 checks (Z, X, R/S/D/T/I, comm with spaces/parens, empty,
+  no-parenthesis, no-state, spaces-only, garbage).
 - Stack pristine → Fedora → 1000–1006 applies cleanly and reproduces
   the dev tree byte-identically (verified in /tmp, `diff -rq` clean).
 - Mock build with Patch1006: **success** (main RPM 632K;

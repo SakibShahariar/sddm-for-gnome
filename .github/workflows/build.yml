@@ -36,3 +36,4 @@ jobs:
           for p in fork/patches/fork/*.patch; do patch -d fork/work/dev -p1 < "$p"; done
           make integrated-test-build
           su tester -c "COMPAT_BIN=$GITHUB_WORKSPACE/sddm-gnome-integrated-test COMPAT_INTEGRATED=1 python3 tests/test_protocol.py"
+          su tester -c "./fork/work/integrated-build/procstat-test"

@@ -1,5 +1,5 @@
 diff --git a/src/helper/waylandhelper.cpp b/src/helper/waylandhelper.cpp
-index d98562c..57d1439 100644
+index d98562c..366b855 100644
 --- a/src/helper/waylandhelper.cpp
 +++ b/src/helper/waylandhelper.cpp
 @@ -26,6 +26,7 @@
@@ -16,7 +16,9 @@ index d98562c..57d1439 100644
  
 +// True if the process has already exited, even when its finished()
 +// signal has not been delivered yet (QProcess::state() may still say
-+// Running for an un-reaped zombie). Linux: /proc/<pid>/stat state 'Z'.
++// Running for an un-reaped zombie). Missing/unreadable /proc entries
++// and unparseable stat data count as dead (see
++// processStatIndicatesDead).
 +static bool processAlreadyDead(QProcess *process)
 +{
 +    if (!process || process->state() == QProcess::NotRunning)
@@ -27,9 +29,7 @@ index d98562c..57d1439 100644
 +    QFile stat(QStringLiteral("/proc/%1/stat").arg(pid));
 +    if (!stat.open(QIODevice::ReadOnly))
 +        return true;
-+    const QByteArray contents = stat.readAll();
-+    const int paren = contents.lastIndexOf(')');
-+    return paren >= 0 && paren + 2 < contents.size() && contents.at(paren + 2) == 'Z';
++    return processStatIndicatesDead(stat.readAll());
 +}
 +
  void stopProcess(QProcess *process)
@@ -103,10 +103,39 @@ index d98562c..57d1439 100644
      if (m_watcher->status() == WaylandSocketWatcher::Started) {
          m_environment.insert(QStringLiteral("WAYLAND_DISPLAY"), m_watcher->socketName());
 diff --git a/src/helper/waylandhelper.h b/src/helper/waylandhelper.h
-index c938660..cc6c410 100644
+index c938660..a4e6eac 100644
 --- a/src/helper/waylandhelper.h
 +++ b/src/helper/waylandhelper.h
-@@ -44,6 +44,14 @@ private:
+@@ -23,6 +23,28 @@
+ #include <QProcess>
+ 
+ namespace SDDM {
++
++// Parses the state field of /proc/<pid>/stat contents. Returns true
++// when the process is dead: state 'Z' (zombie) or 'X' (dead), or the
++// data is empty/malformed (an unparseable state must never be taken
++// as proof that the process is alive). Field 2 (comm) is parenthesized
++// and may itself contain spaces or parentheses, so only the LAST ')'
++// terminates it; the state is the first field after it.
++inline bool processStatIndicatesDead(const QByteArray &statContents)
++{
++    const int paren = statContents.lastIndexOf(')');
++    if (paren < 0)
++        return true;
++    int i = paren + 1;
++    while (i < statContents.size()
++           && (statContents.at(i) == ' ' || statContents.at(i) == '\t'))
++        ++i;
++    if (i >= statContents.size())
++        return true;
++    const char state = statContents.at(i);
++    return state == 'Z' || state == 'X';
++}
++
+ class WaylandSocketWatcher;
+ 
+ class WaylandHelper : public QObject
+@@ -44,6 +66,14 @@ private:
      QProcess *m_greeterProcess = nullptr;
      WaylandSocketWatcher * const m_watcher;
  

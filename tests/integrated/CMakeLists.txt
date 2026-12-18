@@ -43,6 +43,11 @@ set_source_files_properties(
 target_link_libraries(sddm-gnome-integrated-test
     Qt6::Core Qt6::DBus Qt6::Network Qt6::Qml ${GIO_LIBRARIES} pam pthread)
 
+# Focused unit tests for the WaylandHelper /proc state parser (#7).
+add_executable(procstat-test procstat_test.cpp)
+target_include_directories(procstat-test PRIVATE ${FORK_SRC}/src/helper)
+target_link_libraries(procstat-test Qt6::Core)
+
 # Test sddm-helper (real helper sources + COMPAT_TESTING fake backend).
 add_executable(sddm-helper
     ${FORK_SRC}/src/common/Configuration.cpp
