@@ -103,10 +103,10 @@ index d98562c..366b855 100644
      if (m_watcher->status() == WaylandSocketWatcher::Started) {
          m_environment.insert(QStringLiteral("WAYLAND_DISPLAY"), m_watcher->socketName());
 diff --git a/src/helper/waylandhelper.h b/src/helper/waylandhelper.h
-index c938660..a4e6eac 100644
+index c938660..f8e200e 100644
 --- a/src/helper/waylandhelper.h
 +++ b/src/helper/waylandhelper.h
-@@ -23,6 +23,28 @@
+@@ -23,6 +23,42 @@
  #include <QProcess>
  
  namespace SDDM {
@@ -129,13 +129,27 @@ index c938660..a4e6eac 100644
 +    if (i >= statContents.size())
 +        return true;
 +    const char state = statContents.at(i);
++    // Valid Linux process states (proc(5)); everything else is
++    // malformed and treated as dead.
++    switch (state) {
++    case 'R': case 'S': case 'D': case 'T': case 't':
++    case 'Z': case 'X': case 'I':
++        break;
++    default:
++        return true;
++    }
++    // Field boundary: the state is one character, followed by
++    // whitespace (or end of data). Reject e.g. "Sx".
++    if (i + 1 < statContents.size()
++        && statContents.at(i + 1) != ' ' && statContents.at(i + 1) != '\t')
++        return true;
 +    return state == 'Z' || state == 'X';
 +}
 +
  class WaylandSocketWatcher;
  
  class WaylandHelper : public QObject
-@@ -44,6 +66,14 @@ private:
+@@ -44,6 +80,14 @@ private:
      QProcess *m_greeterProcess = nullptr;
      WaylandSocketWatcher * const m_watcher;
  

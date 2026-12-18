@@ -332,7 +332,7 @@ any code moves.
 ## Issue #7 record (Wayland greeter crash propagation)
 
 - Patch1006 (`1006-waylandhelper-crash-propagation.patch`, sha256
-  `633d399f2cf4e56b8321f9ad32fc88a4a618a59ed9a984dfd692180343762351`):
+  `c300c97f461a2659ded1b3dbd3a00e35a19a0abb0c8d86aeecc03a17c34f80a2`):
   `WaylandHelper` gains explicit intentional-stop tracking
   (`m_stopping`, set first in `stop()` before any `waitForFinished`
   nested event-loop processing). Unexpected compositor exit (any
@@ -384,6 +384,12 @@ any code moves.
   tests (`tests/integrated/procstat_test.cpp`, run in CI):
   15/15 checks (Z, X, R/S/D/T/I, comm with spaces/parens, empty,
   no-parenthesis, no-state, spaces-only, garbage).
+- Strict state validation (Commander review): only the documented
+  Linux states `R S D T t Z X I` are accepted; any other character
+  (e.g. `?`, `Q`) is malformed → dead, and the state must be followed
+  by whitespace or end of data (so `Sx` is rejected, not read as
+  `S`). Focused tests extended to 22 checks (adds t, end-of-data,
+  tab delimiter, ?, Q, Sx, Zx).
 - Stack pristine → Fedora → 1000–1006 applies cleanly and reproduces
   the dev tree byte-identically (verified in /tmp, `diff -rq` clean).
 - Mock build with Patch1006: **success** (main RPM 632K;

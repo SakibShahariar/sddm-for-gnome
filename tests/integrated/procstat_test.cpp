@@ -32,7 +32,10 @@ int main()
     check("S sleeping", "1234 (weston) S 1 1234 1234 0 -1 0", false);
     check("D uninterruptible", "1234 (weston) D 1 1234 1234 0 -1 0", false);
     check("T stopped", "1234 (weston) T 1 1234 1234 0 -1 0", false);
+    check("t tracing stop", "1234 (weston) t 1 1234 1234 0 -1 0", false);
     check("I idle", "1234 (weston) I 1 1234 1234 0 -1 0", false);
+    check("state at end of data", "1234 (weston) S", false);
+    check("state then tab", "1234 (weston) S\t1 1234", false);
 
     // comm may contain spaces and parentheses: only the LAST ')' ends it.
     check("comm with spaces", "1234 (a process name) S 1 1234 1234 0 -1 0", false);
@@ -45,6 +48,10 @@ int main()
     check("parenthesis but no state", "1234 (weston)", true);
     check("parenthesis + spaces only", "1234 (weston)    ", true);
     check("garbage", "\x01\x02not a stat line", true);
+    check("unknown state ?", "1234 (weston) ? 1", true);
+    check("invalid state Q", "1234 (weston) Q 1", true);
+    check("state followed by x (Sx)", "1234 (weston) Sx 1", true);
+    check("zombie with bad delimiter", "1234 (weston) Zx 1", true);
 
     QTextStream(stdout) << (failures == 0 ? "ALL PASSED\n" : "FAILURES\n");
     return failures == 0 ? 0 : 1;
