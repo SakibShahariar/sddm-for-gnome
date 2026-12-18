@@ -1,6 +1,3 @@
-# Disable X11 for RHEL 10+
-%bcond x11 %[%{undefined rhel} || 0%{?rhel} < 10]
-
 ### Fork identity (Stage 1, see BASELINE.md): derived from Fedora's
 ### sddm-0.21.0-16.fc45 spec (fork/fedora/sddm.spec.orig). Package name,
 ### release line, and conflicts differ; sources, patches, build, and
@@ -9,7 +6,7 @@
 
 Name:           sddm-gnome-fork
 Version:        0.21.0
-Release:        1%{?dist}
+Release:        2%{?dist}
 License:        GPL-2.0-or-later
 Summary:        QML based desktop and login manager (GNOME-compatible fork)
 
@@ -84,8 +81,6 @@ Source13: sddm.conf
 Source14: README.scripts
 # sysconfig snippet
 Source15: sddm.sysconfig
-# sddm x11 override config
-Source16:  sddm-x11.conf
 # sysusers config file. note these are shipped in the upstream tarball
 # but we cannot use the files from the tarball for %pre scriptlet
 # generation, so we duplicate them as source files for that purpose;
@@ -102,6 +97,12 @@ Provides: service(graphical-login) = sddm
 # Distinct fork package identity (G3): never co-install with stock
 # SDDM; installing this package replaces stock sddm in one transaction.
 Conflicts:      sddm
+# Phase 1 (GNOME Wayland primary): the x11 greeter subpackage is no
+# longer shipped. Obsolete/Provide it so upgrades of existing
+# installations replace it with the main package (the greeter display
+# server virtual is then satisfied by sddm-gnome-fork-wayland-generic).
+Obsoletes:      sddm-gnome-fork-x11 < %{version}-%{release}
+Provides:       sddm-gnome-fork-x11 = %{version}-%{release}
 
 BuildRequires:  cmake >= 2.8.8
 BuildRequires:  extra-cmake-modules
@@ -140,9 +141,6 @@ Requires: kf6-kimageformats%{?_isa}
 Requires: system-logos
 %endif
 Requires: systemd
-%if %{with x11}
-Requires: xorg-x11-xinit
-%endif
 %{?systemd_requires}
 
 Requires(pre): shadow-utils
@@ -171,24 +169,6 @@ to use Weston for the greeter display server.
 
 This is the generic default Wayland configuration provided
 by SDDM.
-
-%if %{with x11}
-%package x11
-Summary: X11 SDDM greeter configuration
-Provides: sddm-greeter-displayserver
-Conflicts: sddm-greeter-displayserver
-Conflicts: sddm-x11
-# This will eventually go away...
-Provides: deprecated()
-Requires: xorg-x11-server-Xorg
-Requires: %{name} = %{version}-%{release}
-Recommends: qt6-qtvirtualkeyboard
-BuildArch: noarch
-
-%description x11
-This package contains configuration and dependencies for SDDM
-to use X11 for the greeter display server.
-%endif
 
 %package themes
 Summary: SDDM Themes
@@ -248,9 +228,6 @@ install -Dpm 644 %{SOURCE18} %{buildroot}%{_sysconfdir}/pam.d/sddm-gnome-unlock-
 install -Dpm 644 %{SOURCE13} %{buildroot}%{_sysconfdir}/sddm.conf
 install -Dpm 644 %{SOURCE14} %{buildroot}%{_datadir}/sddm/scripts/README.scripts
 install -Dpm 644 %{SOURCE15} %{buildroot}%{_sysconfdir}/sysconfig/sddm
-%if %{with x11}
-install -Dpm 644 %{SOURCE16} %{buildroot}%{_prefix}/lib/sddm/sddm.conf.d/x11.conf
-%endif
 mkdir -p %{buildroot}/run/sddm
 mkdir -p %{buildroot}%{_localstatedir}/lib/sddm
 mkdir -p %{buildroot}%{_sysconfdir}/sddm/
@@ -333,12 +310,6 @@ ln -sr %{buildroot}%{_bindir}/sddm-greeter-qt6 %{buildroot}%{_bindir}/sddm-greet
 
 %files wayland-generic
 # No files since default configuration
-
-
-%if %{with x11}
-%files x11
-%{_prefix}/lib/sddm/sddm.conf.d/x11.conf
-%endif
 
 
 %files themes

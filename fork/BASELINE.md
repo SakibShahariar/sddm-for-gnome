@@ -132,6 +132,42 @@ TTY recovery (no graphical session needed):
 survive swaps; the fork-only `/etc/pam.d/sddm-gnome-unlock-password` is
 removed with the fork and restored on reinstall.
 
+## Phase 1 record (GNOME Wayland primary target, issue #14)
+
+- Spec: dropped the `sddm-gnome-fork-x11` subpackage, its `Source16`
+  (`sddm-x11.conf`, removed), the `x11` bcond, and the main package's
+  `Requires: xorg-x11-xinit`. The X11 implementation code, enums, helper
+  target and lifecycle branches are unchanged.
+- Upgrade handling: main declares
+  `Obsoletes: sddm-gnome-fork-x11 < %{version}-%{release}` and
+  `Provides: sddm-gnome-fork-x11 = %{version}-%{release}`; Release
+  bumped to 2 so existing installations actually upgrade. Verified
+  relationships: the x11 subpackage owned only
+  `/usr/lib/sddm/sddm.conf.d/x11.conf` and required
+  `xorg-x11-server-Xorg`; the Wayland path depends on
+  `sddm-greeter-displayserver`/`weston`, provided by
+  `sddm-gnome-fork-wayland-generic` (no files), so removing x11 cannot
+  remove Wayland-path files.
+- Packaging test: `tests/packaging_test.sh`, run in CI (asserts no x11
+  subpackage/source/dependency, Obsoletes/Provides present, Wayland
+  requires/provides intact).
+- Mock build: success. Final RPMs (0.21.0-2.fc45): main sha256
+  `f6b17fedd44c7975c642ad5ea9ac62657feb035ffa3800f766d9eb88041ffcc4`,
+  themes `b0fb1ea7…`, wayland-generic `3c2747c6…`.
+- VM acceptance (Fedora 45): upgrade from an installed x11-subpackage
+  set removed `sddm-gnome-fork-x11`, installed `wayland-generic`
+  (now the `sddm-greeter-displayserver` provider) and removed
+  `x11.conf`; GNOME session `Type=wayland`; XWayland verified by
+  launching a GTK X11 client (`Xwayland :0` started); factory
+  create/dedup same path with one greeter; weston+greeter crash →
+  `exited with 2`, VT returned to the session; `rpm -V` shows only the
+  expected runtime-directory metadata; manual rollback to 0.21.0-1 and
+  restore to 0.21.0-2 both verified (`dnf history undo` cannot restore
+  local-file RPMs); fresh package install verified.
+- Known limits: X11 greeter/X11 session support remains in the source
+  but is unshipped; GNOME X11 sessions are no longer a supported
+  target (XWayland applications are unaffected and remain supported).
+
 ## Build & verification record (Stage 1)
 
 - `fork/extract.sh` on the host: pristine tarball + all 9 Fedora patches

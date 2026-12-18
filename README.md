@@ -28,6 +28,18 @@ SDDM and GNOME Shell unmodified. See `RESEARCH.md` for the full
 source-traced analysis, SDDM-vs-GDM comparison, Fedora packaging notes,
 security considerations, testing strategy, and phased plan.
 
+## Supported target
+
+The supported target is **GNOME on Wayland** (Fedora). GNOME X11 sessions
+are no longer a supported target for this project. XWayland applications
+still work inside the GNOME Wayland session: XWayland is started by Mutter
+as part of the session, and SDDM does not manage it.
+
+The X11 greeter subpackage (`sddm-gnome-fork-x11`) is no longer shipped;
+the Wayland greeter configuration (`sddm-gnome-fork-wayland-generic` with
+Weston) is the only greeter package. Existing installations are upgraded
+through the main package's `Obsoletes`/`Provides` for the old subpackage.
+
 ## Installing / rolling back the fork
 
 Build RPMs in a Fedora 45 VM/container (`BUILD_MOCK=1 fork/build-srpm.sh`;
