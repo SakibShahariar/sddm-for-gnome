@@ -59,6 +59,10 @@ Patch1000:      1000-gnome-compat-channels.patch
 Patch1001:      1001-helper-reauth.patch
 ## fork patches (cleanup #5: remove dead self_exe state)
 Patch1002:      1002-remove-dead-self-exe.patch
+## fork patches (cleanup #6: session-reuse service check backport)
+Patch1003:      1003-reuse-autologin-service.patch
+## fork patches (#11: fix fetchAvailableVt STRINGIFY VT detection)
+Patch1004:      1004-fix-vt-stringify.patch
 
 # Shamelessly stolen from gdm
 Source10:       sddm.pam

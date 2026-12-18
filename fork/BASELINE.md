@@ -193,3 +193,31 @@ any code moves.
   introduced or worsened by this fix; validation used
   `Relogin=false` in the VM config only where noted.
 - Suites: integrated 74/74, standalone 73/73.
+
+## Cleanup #6 record (session-reuse service check backport)
+
+- Patch1003 (`1003-reuse-autologin-service.patch`, sha256
+  `1b7c9c4f4d3fd252a201000eac4f3dfa87d060578d3910f3210bf9d6a9789cc7`):
+  `Display::startAuth` reuse search now accepts logind sessions with
+  service `sddm` **or** `sddm-autologin` (state must still be
+  `online`; password verification still precedes reuse activation).
+  Mirrors current upstream; inherited gap in the pinned 0.21.0 base,
+  not fork-introduced. Committed together with the spec Patch1003
+  line after #11 landed separately (Patch1004 untouched).
+- VM acceptance (mock-RPM daemon = Patch1000+1001+1002+1003+1004):
+  (1) autologin session on tty1 → lock → factory greeter on tty3 →
+  greeter login reuses the **same logind session id**, unlocked;
+  (2) daemon SIGKILL restart variant: pre-restart autologin session
+  persists (online/locked), fresh daemon's greeter login reuses
+  the **same pre-restart session id**; (3) `sddm`-service session
+  reuse regression passes (same id reactivated).
+  Graceful `systemctl restart` ends autologin sessions (daemon stop
+  terminates its session helper — pre-existing SDDM behavior, also
+  present upstream); SIGKILL restart preserves them.
+- Suites: integrated 74/74, standalone 73/73. Mock build with the
+  full stack: success (see #11 record; same tree). VM autologin
+  config restored to `Relogin=true` after testing (the only VM
+  config deviation during #6/#11 validation was
+  `Relogin=false`, used to isolate the #11 VT-allocation fix from
+  the upstream autologin-on-transient-display interaction filed
+  under #9's scope notes).
