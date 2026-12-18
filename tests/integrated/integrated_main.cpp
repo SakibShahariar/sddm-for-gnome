@@ -97,7 +97,7 @@ protected:
             return GreeterRequestPending;
 
         const int delayMs = mode == QLatin1String("slow") ? 1200
-                          : mode == QLatin1String("late") ? 1500 : 50;
+                          : mode == QLatin1String("late") ? 5000 : 50;
         const QString path =
             QStringLiteral("/org/gnome/DisplayManager/Displays/%1_test").arg(seatName);
         QTimer::singleShot(delayMs, this, [this, token, path] {

@@ -453,7 +453,7 @@ def main():
                 "org.gnome.DisplayManager", FACTORY_PATH, FACTORY,
                 "CreateTransientDisplay", None, GLib.VariantType("(o)")))
             check("CreateTransientDisplay times out", err is not None, f"err={err}")
-            time.sleep(1.2)  # late success would fire at 1.5 s
+            time.sleep(4.5)  # late success fires at 5 s, well after the 1 s timeout
             err = expect_error(lambda: c.call(
                 "org.gnome.DisplayManager",
                 "/org/gnome/DisplayManager/Displays/seat0_test",
