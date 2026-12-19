@@ -540,3 +540,52 @@ any code moves.
 - Pre-existing synchronous calls in the factory entry
   (`GetConnectionCredentials`/logind session resolution, Manager paths)
   are unchanged and out of this follow-up's scope.
+
+## Deployment Phase D record (Cage greeter compositor, cursor baseline)
+
+On the Fedora 45 Latitude 7480 (Intel HD 620, i915), after the fork was
+deployed:
+
+- **Weston DRM greeter: cursor invisible** (pointer events delivered;
+  hover worked under the pointing stick). Stock upstream SDDM behaved the
+  same, so this is not fork-specific. Nested Weston displayed both
+  compositor and client cursors; the Pixman renderer did not restore
+  visibility; the i915 cursor plane stayed hidden in captures; the debugfs
+  framebuffer interface exposes metadata only. Root cause not proven.
+- **Cage 0.3.1 (`cage -s`, wlroots 0.20.2) accepted as greeter
+  compositor:** the cursor is visible. `CompositorCommand=cage -s`.
+- **UI scaling:** `GreeterEnvironment=QT_SCALE_FACTOR=1.6666667` (GNOME
+  monitor scale 1.6667 on 2560x1440) made the greeter legible; accepted.
+- **Xcursor selection** (nominal sizes measured from the files; algorithm
+  from upstream `_XcursorFindBestSize`: nearest size, ties keep the first
+  TOC entry):
+  - Bibata-Material-Peach: 16, 20, 22, 24, 28, 32, 48, 64, 72, 84, 96.
+  - Adwaita: 24, 30, 36, 48, 72, 96.
+  - Request 24 -> 24 px; request 40 -> 32 px (32/48 tie, 32 first);
+    request 48 -> exact 48 px.
+- **`CursorSize=40` still looked small** (consistent with the 32 px
+  selection). **`CursorSize=48` passed visually and is the accepted
+  working baseline.**
+
+Final configuration hashes:
+
+- `10-sddm-setup.conf` sha256
+  `cf363b4c53363d340a904354e86e322fae6bbea51530c64e374b2244bfd6c297`
+  (`CompositorCommand=cage -s`, `QT_SCALE_FACTOR=1.6666667`).
+- `30-cursor.conf` sha256
+  `911cb087eb320557809deb8796348c59297d3ad8ccc8fc1ab064eee6bfa49438`
+  (`Bibata-Material-Peach`, 48).
+- 24 px rollback preserved at
+  `/root/dm-backup/30-cursor.conf.before-size48-test-20261219-205852`
+  (sha256 `e47ca00c50640f75a0335cea88ad543dbd7a910b4517cc770912292aa104b127`).
+
+Password login from the Cage greeter succeeded and the GNOME Wayland
+session was recovered.
+
+Measured vs source-based: the nominal sizes and TOC order (file parsing),
+screenshot cursor absence, and the visual 24/40/48 results are measured;
+the selection algorithm, Cage's `XCURSOR_*` reading and Weston's own
+cursor behaviour are source-based explanations; hardware-plane causation
+is not proven. Touchpad movement, pointing-stick movement and hover
+response were not individually verified in the 48 px round (stick hover
+was observed in an earlier greeter round).
