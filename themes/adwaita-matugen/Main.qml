@@ -105,13 +105,17 @@ Rectangle {
             GradientStop { position: 1.0; color: Qt.rgba(root.cScrim.r, root.cScrim.g, root.cScrim.b, 0.45) }
         }
     }
-    // soft edge vignette: the border of a hugely rounded rectangle
-    Rectangle {
-        anchors.fill: parent
-        radius: height
-        color: "transparent"
-        border.width: height * 0.30
-        border.color: Qt.rgba(root.cScrim.r, root.cScrim.g, root.cScrim.b, 0.16)
+    // soft edge vignette: stacked rounded borders give a stepped falloff
+    // (three low-alpha rings instead of one visible hard edge)
+    Repeater {
+        model: [ {w: 0.36, a: 0.045}, {w: 0.27, a: 0.045}, {w: 0.18, a: 0.045} ]
+        delegate: Rectangle {
+            anchors.fill: parent
+            radius: height
+            color: "transparent"
+            border.width: height * modelData.w
+            border.color: Qt.rgba(root.cScrim.r, root.cScrim.g, root.cScrim.b, modelData.a)
+        }
     }
 
     // ---- clock (top, elegant) ----
