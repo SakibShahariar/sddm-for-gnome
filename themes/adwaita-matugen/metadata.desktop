@@ -1,0 +1,10 @@
+[SddmGreeterTheme]
+Name=Adwaita (Matugen)
+Description=GNOME-style login screen: cinematic wallpaper, elegant clock, centred glass login panel. Palette driven by Matugen.
+Author=Sakib Shahariar
+Version=0.4.0
+Type=sddm-theme
+MainScript=Main.qml
+ConfigFile=theme.conf
+Theme-Id=adwaita-matugen
+Theme-API=2.0
